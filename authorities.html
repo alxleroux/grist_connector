@@ -130,17 +130,35 @@ function buildValue() {
   return parts.concat(extra).join(', ');
 }
 
-async function persist() {
-  if (currentId == null || !mappings || !mappings.ExternalId) {
+let queue = Promise.resolve();
+let pending = 0;
+
+// Change one service (id = value, or null to remove), keeping all the others.
+function change(key, id) {
+  const rowId = currentId;
+  const col = mappings && mappings.ExternalId;
+  if (rowId == null || !col) {
     setStatus('No row to write to. Link the widget to your table and map the columns.', 'err');
     return;
   }
-  const value = buildValue();
+  pending++;
+  queue = queue.then(() => doChange(rowId, col, key, id)).catch(() => {}).then(() => { pending--; });
+}
+
+async function doChange(rowId, col, key, id) {
   try {
+    // Re-read the current cell so previous values are never lost
+    const fresh = await grist.fetchSelectedRecord(rowId);
+    let current = null;
+    if (fresh) current = fresh.ExternalId !== undefined ? fresh.ExternalId : fresh[col];
+    parseValue(current);
+    if (id) selected[key] = id; else delete selected[key];
+    const value = buildValue();
     const fields = {};
-    fields[mappings.ExternalId] = value;
-    await grist.getTable().update({ id: currentId, fields });
-    setStatus('Saved: ' + (value || '(empty)'), 'ok');
+    fields[col] = value;
+    await grist.getTable().update({ id: rowId, fields });
+    renderTabs(); renderChips(); renderResults();
+    setStatus('Was: ' + (current || '(empty)') + '  |  Saved: ' + (value || '(empty)'), 'ok');
   } catch (e) {
     setStatus('Could not save: ' + e.message, 'err');
   }
@@ -177,7 +195,7 @@ function renderChips() {
     const x = document.createElement('button');
     x.title = 'Remove';
     x.textContent = '\u00d7';
-    x.onclick = () => { delete selected[s.key]; renderTabs(); renderChips(); renderResults(); persist(); };
+    x.onclick = () => change(s.key, null);
     chip.appendChild(a);
     chip.appendChild(x);
     el.appendChild(chip);
@@ -233,11 +251,7 @@ async function search() {
 qEl.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 300); });
 
 function choose(item) {
-  selected[activeKey] = item.id;
-  renderTabs();
-  renderChips();
-  renderResults();
-  persist();
+  change(activeKey, item.id);
 }
 
 // ---- Grist events ----
@@ -254,7 +268,7 @@ grist.onRecord((rec, m) => {
   }
   mappings = m;
   currentId = rec.id;
-  parseValue(rec.ExternalId);
+  if (pending === 0) parseValue(rec.ExternalId);
   renderTabs();
   renderChips();
   const name = rec.Name == null ? '' : String(rec.Name);
