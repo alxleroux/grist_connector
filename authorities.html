@@ -26,11 +26,19 @@
 </style>
 </head>
 <body>
+<div id="main">
   <div id="tabs"></div>
   <input id="q" placeholder="Search...">
   <div id="status">Select a row in the table...</div>
   <ul id="results"></ul>
   <div id="chips"></div>
+</div>
+<div id="config" style="display:none">
+  <b>Sources to use</b>
+  <div id="cfgList" style="margin:8px 0"></div>
+  <button id="cfgSave">Save</button> <button id="cfgCancel">Cancel</button>
+  <div id="cfgMsg" style="color:#8a1c1c;font-size:12px;margin-top:6px"></div>
+</div>
 
 <script>
 const LANG = 'en';   // Wikidata search language
@@ -98,6 +106,15 @@ let lastItems = [];
 let reqToken = 0;
 let timer = null;
 
+function validKeys(list) {
+  return (list || []).map(k => String(k).trim().toLowerCase()).filter(k => byKey[k]);
+}
+const urlParam = new URLSearchParams(location.search).get('sources');
+const urlKeys = validKeys(urlParam ? urlParam.split(',') : []);
+const allKeys = SOURCES.map(s => s.key);
+let enabledKeys = urlKeys.length ? urlKeys : allKeys;
+if (!enabledKeys.includes(activeKey)) activeKey = enabledKeys[0];
+
 const qEl = document.getElementById('q');
 const statusEl = document.getElementById('status');
 const resultsEl = document.getElementById('results');
@@ -110,6 +127,7 @@ grist.ready({
     { name: "Name", title: "Name to search" },
     { name: "ExternalId", title: "external_id (output)" },
   ],
+  onEditOptions: () => showConfig(true),
 });
 
 // ---- value parsing / building ----
@@ -168,7 +186,7 @@ async function doChange(rowId, col, key, id) {
 function renderTabs() {
   const el = document.getElementById('tabs');
   el.textContent = '';
-  SOURCES.forEach(s => {
+  SOURCES.filter(s => enabledKeys.includes(s.key)).forEach(s => {
     const b = document.createElement('button');
     b.className = 'tab' + (s.key === activeKey ? ' active' : '') + (selected[s.key] ? ' done' : '');
     b.textContent = (selected[s.key] ? '\u2713 ' : '') + s.label;
@@ -282,6 +300,51 @@ grist.onRecord((rec, m) => {
     renderResults();
   }
 });
+
+grist.onOptions(opts => {
+  const saved = validKeys(opts && Array.isArray(opts.sources) ? opts.sources : []);
+  enabledKeys = saved.length ? saved : (urlKeys.length ? urlKeys : allKeys);
+  if (!enabledKeys.includes(activeKey)) activeKey = enabledKeys[0];
+  renderTabs();
+  search();
+});
+
+function showConfig(on) {
+  document.getElementById('main').style.display = on ? 'none' : '';
+  document.getElementById('config').style.display = on ? '' : 'none';
+  if (!on) return;
+  const list = document.getElementById('cfgList');
+  list.textContent = '';
+  SOURCES.forEach(s => {
+    const label = document.createElement('label');
+    label.style.display = 'block';
+    label.style.margin = '4px 0';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = s.key;
+    cb.checked = enabledKeys.includes(s.key);
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode(' ' + s.label));
+    list.appendChild(label);
+  });
+  document.getElementById('cfgMsg').textContent = '';
+}
+
+document.getElementById('cfgCancel').onclick = () => showConfig(false);
+document.getElementById('cfgSave').onclick = async () => {
+  const keys = Array.from(document.querySelectorAll('#cfgList input:checked')).map(c => c.value);
+  if (!keys.length) { document.getElementById('cfgMsg').textContent = 'Select at least one source.'; return; }
+  try {
+    await grist.setOption('sources', keys);
+    enabledKeys = keys;
+    if (!enabledKeys.includes(activeKey)) activeKey = enabledKeys[0];
+    renderTabs();
+    showConfig(false);
+    search();
+  } catch (e) {
+    document.getElementById('cfgMsg').textContent = 'Could not save: ' + e.message;
+  }
+};
 
 renderTabs();
 renderChips();
