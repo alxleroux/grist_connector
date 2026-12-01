@@ -43,7 +43,7 @@ grist.ready({
 const dbg = document.getElementById('debug');
 let recordsInfo = '';
 let recordInfo = 'onRecord not called yet';
-function showDebug() { dbg.textContent = 'DEBUG\n' + recordsInfo + '\n' + recordInfo; }
+function showDebug() { dbg.textContent = 'DEBUG v1.0\n' + recordsInfo + '\n' + recordInfo; }
 showDebug();
 
 grist.onRecords((recs, mapped) => {
