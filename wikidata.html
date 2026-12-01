@@ -4,18 +4,30 @@
 <meta charset="utf-8">
 <script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
 <style>
-  body { font-family: sans-serif; margin: 8px; }
+  body { font-family: sans-serif; margin: 8px; font-size: 14px; }
+  #q { width: 100%; box-sizing: border-box; padding: 6px; }
+  #status { margin: 6px 0; padding: 4px 6px; background: #f3f3f3; color: #444; font-size: 12px; }
+  #status.ok { background: #e3f6e3; color: #165c16; }
+  #status.err { background: #fde4e4; color: #8a1c1c; }
+  ul { padding: 0; margin: 0; }
   li { padding: 6px; cursor: pointer; list-style: none; border-bottom: 1px solid #ddd; }
   li:hover { background: #eef; }
   small { color: #666; }
 </style>
 </head>
 <body>
-  <input id="q" placeholder="Search Wikidata..." style="width:100%">
+  <input id="q" placeholder="Search Wikidata...">
+  <div id="status">Select a row in the table...</div>
   <ul id="results"></ul>
 
 <script>
 let currentId = null;
+const statusEl = document.getElementById('status');
+
+function setStatus(msg, cls) {
+  statusEl.textContent = msg;
+  statusEl.className = cls || '';
+}
 
 grist.ready({
   requiredAccess: 'full',
@@ -26,36 +38,69 @@ grist.ready({
   ],
 });
 
-grist.onRecord(async (rec, mapped) => {
-  if (!mapped) return;
+grist.onRecord((rec, mapped) => {
+  if (!rec) {
+    currentId = null;
+    setStatus('No row selected. Link this widget to your table with "Select By".', 'err');
+    return;
+  }
+  if (!mapped) {
+    currentId = null;
+    setStatus('Columns are not mapped (see the Visible columns section).', 'err');
+    return;
+  }
   currentId = rec.id;
-  document.getElementById('q').value = mapped.Name || '';
-  search(mapped.Name);
+  const name = mapped.Name == null ? '' : String(mapped.Name);
+  document.getElementById('q').value = name;
+  setStatus('Row id ' + currentId + (name ? '' : ' (empty name)'));
+  search(name);
 });
 
 document.getElementById('q').addEventListener('input', e => search(e.target.value));
 
 async function search(text) {
   const ul = document.getElementById('results');
-  if (!text) { ul.innerHTML = ''; return; }
-  const url = 'https://www.wikidata.org/w/api.php?action=wbsearchentities'
-    + '&format=json&origin=*&language=en&limit=10&search=' + encodeURIComponent(text);
-  const data = await (await fetch(url)).json();
-  ul.innerHTML = '';
-  for (const item of data.search || []) {
-    const li = document.createElement('li');
-    li.innerHTML = `<b>${item.label}</b> (${item.id})<br><small>${item.description || ''}</small>`;
-    li.onclick = () => choose(item);
-    ul.appendChild(li);
+  if (!text || !text.trim()) { ul.innerHTML = ''; return; }
+  try {
+    const url = 'https://www.wikidata.org/w/api.php?action=wbsearchentities'
+      + '&format=json&origin=*&language=en&uselang=en&limit=10&search=' + encodeURIComponent(text);
+    const data = await (await fetch(url)).json();
+    ul.innerHTML = '';
+    for (const item of data.search || []) {
+      const li = document.createElement('li');
+      const b = document.createElement('b');
+      b.textContent = item.label || item.id;
+      li.appendChild(b);
+      li.appendChild(document.createTextNode(' (' + item.id + ')'));
+      li.appendChild(document.createElement('br'));
+      const s = document.createElement('small');
+      s.textContent = item.description || '';
+      li.appendChild(s);
+      li.onclick = () => choose(item);
+      ul.appendChild(li);
+    }
+    if (!(data.search || []).length) ul.textContent = 'No match found.';
+  } catch (e) {
+    setStatus('Wikidata search failed: ' + e.message, 'err');
   }
 }
 
 async function choose(item) {
-  const fields = grist.mapColumnNames({
-    WikidataId: item.id,
-    WikidataLabel: item.label,
-  });
-  await grist.selectedTable.update({ id: currentId, fields });
+  if (currentId == null) {
+    setStatus('No row to write to. Link the widget to your table with "Select By" and click a row.', 'err');
+    return;
+  }
+  try {
+    const fields = grist.mapColumnNames({
+      WikidataId: item.id,
+      WikidataLabel: item.label,
+    });
+    if (!fields) throw new Error('columns not mapped');
+    await grist.selectedTable.update({ id: currentId, fields });
+    setStatus('Saved ' + item.id + ' in row ' + currentId, 'ok');
+  } catch (e) {
+    setStatus('Could not save: ' + e.message, 'err');
+  }
 }
 </script>
 </body>
