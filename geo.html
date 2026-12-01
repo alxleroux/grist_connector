@@ -8,8 +8,9 @@
   #tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
   .tab { padding: 4px 10px; border: 1px solid #bbb; border-radius: 14px; background: #fff; cursor: pointer; font-size: 13px; }
   .tab.active { background: #16b378; color: #fff; border-color: #16b378; }
+  .tab.done:not(.active) { border-color: #16b378; color: #0b7a52; }
   #q { width: 100%; box-sizing: border-box; padding: 6px; }
-  #status { margin: 6px 0; padding: 4px 6px; background: #f3f3f3; color: #444; font-size: 12px; }
+  #status { margin: 6px 0; padding: 4px 6px; background: #f3f3f3; color: #444; font-size: 12px; word-break: break-word; }
   #status.ok { background: #e3f6e3; color: #165c16; }
   #status.err { background: #fde4e4; color: #8a1c1c; }
   ul { padding: 0; margin: 0; }
@@ -35,7 +36,7 @@
 </head>
 <body>
 <div id="main">
-  <div style="text-align:right;font-size:12px;margin-bottom:4px"><small style="color:#999">geo v1</small> <a id="gear" href="#" style="color:#555;text-decoration:none">&#9881; Settings</a></div>
+  <div style="text-align:right;font-size:12px;margin-bottom:4px"><small style="color:#999">geo v2</small> <a id="gear" href="#" style="color:#555;text-decoration:none">&#9881; Settings</a></div>
   <div id="tabs"></div>
   <input id="q" placeholder="Search a place...">
   <div id="status">Select a row in the table...</div>
@@ -52,7 +53,7 @@
   <b>GeoNames username</b>
   <div style="margin:6px 0">
     <input id="cfgUser" placeholder="your GeoNames username" style="width:100%;box-sizing:border-box;padding:6px">
-    <small>Free account at geonames.org. After registering, enable "free web services" on your account page. The username is stored in this widget's settings, so people who can open this document can see it.</small>
+    <small>Only needed for GeoNames. Free account at geonames.org; enable "free web services" on your account page. The username is stored in this widget's settings, so people who can open this document can see it.</small>
   </div>
   <button id="cfgSave">Save</button> <button id="cfgCancel">Cancel</button>
   <div id="cfgMsg" style="color:#8a1c1c;font-size:12px;margin-top:6px"></div>
@@ -64,6 +65,7 @@ const LANG = 'en';
 const OSM_DELTA = 0.08;   // size of the map preview, in degrees
 
 function round6(n) { return Math.round(n * 1e6) / 1e6; }
+function lastSegment(s) { return String(s).replace(/\/+$/, '').split('/').pop(); }
 
 async function getJson(url) {
   let res;
@@ -110,11 +112,43 @@ async function searchGeonames(q) {
   }));
 }
 
+async function searchTgn(q) {
+  const term = q.replace(/[+\-&|!(){}\[\]^"~*?:\\\/]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!term) return [];
+  const query = 'SELECT ?p ?label ?parents ?type ?lat ?long { '
+    + '?p luc:term "' + term + '" ; skos:inScheme tgn: ; gvp:prefLabelGVP [xl:literalForm ?label] ; '
+    + 'foaf:focus [wgs:lat ?lat ; wgs:long ?long] . '
+    + 'OPTIONAL { ?p gvp:parentString ?parents } '
+    + 'OPTIONAL { ?p gvp:placeTypePreferred [gvp:prefLabelGVP [xl:literalForm ?type]] } } LIMIT 40';
+  const d = await getJson('https://vocab.getty.edu/sparql.json?query=' + encodeURIComponent(query));
+  const rows = (d.results && d.results.bindings) || [];
+  const seen = {};
+  const out = [];
+  for (const r of rows) {
+    const id = lastSegment(r.p.value);
+    if (seen[id]) continue;
+    seen[id] = true;
+    out.push({
+      id,
+      label: r.label ? r.label.value : id,
+      desc: [r.type && r.type.value, r.parents && r.parents.value].filter(Boolean).join(' \u2022 '),
+      lat: round6(parseFloat(r.lat.value)),
+      lon: round6(parseFloat(r.long.value)),
+    });
+  }
+  const t = term.toLowerCase();
+  const rank = x => { const l = x.label.toLowerCase(); return l === t ? 0 : l.startsWith(t) ? 1 : 2; };
+  out.sort((a, b) => rank(a) - rank(b));
+  return out.slice(0, LIMIT);
+}
+
 const SOURCES = [
   { key: 'geonames', prefix: 'geonames', label: 'GeoNames', search: searchGeonames,
     url: id => 'https://www.geonames.org/' + id },
   { key: 'wikidata', prefix: 'wikidata', label: 'Wikidata', search: searchWikidata,
     url: id => 'https://www.wikidata.org/wiki/' + id },
+  { key: 'tgn', prefix: 'TGN', label: 'Getty TGN', search: searchTgn,
+    url: id => 'https://vocab.getty.edu/page/tgn/' + id },
 ];
 const byKey = {};
 SOURCES.forEach(s => byKey[s.key] = s);
@@ -133,11 +167,15 @@ let enabledKeys = urlKeys.length ? urlKeys : allKeys;
 let activeKey = enabledKeys[0];
 let currentId = null;
 let mappings = null;
-let current = { lat: null, lon: null, ext: '' };
+let coords = { lat: null, lon: null };
+let ids = {};            // source key -> id, from the Source ID column
+let extra = [];          // values with an unknown prefix, kept untouched
 let lastRowKey = null;
 let lastItems = [];
 let reqToken = 0;
 let timer = null;
+let queue = Promise.resolve();
+let pending = 0;
 
 const qEl = document.getElementById('q');
 const statusEl = document.getElementById('status');
@@ -155,6 +193,29 @@ grist.ready({
   ],
   onEditOptions: () => showConfig(true),
 });
+
+// ---- source id column: "geonames:123, wikidata:Q90, TGN:7011179" ----
+function parseIds(v) {
+  ids = {};
+  extra = [];
+  if (!v) return;
+  String(v).split(/[,;]/).map(p => p.trim()).filter(Boolean).forEach(part => {
+    const m = part.match(/^([^:]+):(.+)$/);
+    const src = m && SOURCES.find(s => s.prefix.toLowerCase() === m[1].trim().toLowerCase());
+    if (src) ids[src.key] = m[2].trim();
+    else extra.push(part);
+  });
+}
+function buildIds() {
+  return SOURCES.filter(s => ids[s.key]).map(s => s.prefix + ':' + ids[s.key]).concat(extra).join(', ');
+}
+// Re-read the cell from Grist so earlier IDs are never lost
+async function readIds(rowId, col) {
+  const fresh = await grist.fetchSelectedRecord(rowId);
+  let raw = null;
+  if (fresh) raw = fresh.ExternalId !== undefined ? fresh.ExternalId : fresh[col];
+  parseIds(raw);
+}
 
 // ---- map preview ----
 const pv = document.getElementById('preview');
@@ -186,12 +247,10 @@ function showPreview(el, title, lat, lon) {
   const src = osmEmbed(lat, lon);
   if (pvFrame.getAttribute('src') !== src) pvFrame.src = src;
 }
-
 function hidePreview() {
   pv.style.display = 'none';
   pvFrame.removeAttribute('src');
 }
-
 function attachMapPreview(el, title, lat, lon) {
   el.addEventListener('mouseenter', () => {
     clearTimeout(hideTimer); clearTimeout(showTimer);
@@ -206,26 +265,68 @@ pv.addEventListener('mouseenter', () => clearTimeout(hideTimer));
 pv.addEventListener('mouseleave', () => { hideTimer = setTimeout(hidePreview, 300); });
 document.getElementById('pvClose').onclick = hidePreview;
 
-// ---- saving ----
-async function save(item) {   // item = null clears the coordinates
+// ---- saving (queued; each write re-reads the Source ID cell and merges) ----
+function enqueue(task) {
+  pending++;
+  queue = queue.then(task)
+    .catch(e => setStatus('Could not save: ' + e.message, 'err'))
+    .then(() => { pending--; });
+}
+
+function guard() {
   if (currentId == null || !mappings) {
     setStatus('No row to write to. Link the widget to your table and map the columns.', 'err');
-    return;
+    return null;
   }
-  const ext = item ? byKey[activeKey].prefix + ':' + item.id : '';
-  try {
+  return { rowId: currentId, m: mappings };
+}
+
+function selectItem(item) {
+  const g = guard();
+  if (!g) return;
+  const key = activeKey;
+  enqueue(async () => {
     const fields = {};
-    fields[mappings.Latitude] = item ? item.lat : null;
-    fields[mappings.Longitude] = item ? item.lon : null;
-    if (mappings.ExternalId) fields[mappings.ExternalId] = ext;
-    await grist.getTable().update({ id: currentId, fields });
-    current = { lat: item ? item.lat : null, lon: item ? item.lon : null, ext };
+    fields[g.m.Latitude] = item.lat;
+    fields[g.m.Longitude] = item.lon;
+    if (g.m.ExternalId) {
+      await readIds(g.rowId, g.m.ExternalId);
+      ids[key] = item.id;
+      fields[g.m.ExternalId] = buildIds();
+    }
+    await grist.getTable().update({ id: g.rowId, fields });
+    coords = { lat: item.lat, lon: item.lon };
+    renderTabs(); renderCurrent(); renderResults();
+    setStatus('Saved ' + item.lat + ', ' + item.lon + (g.m.ExternalId ? '  |  Source ID: ' + buildIds() : ''), 'ok');
+  });
+}
+
+function removeId(key) {
+  const g = guard();
+  if (!g || !g.m.ExternalId) return;
+  enqueue(async () => {
+    await readIds(g.rowId, g.m.ExternalId);
+    delete ids[key];
+    const fields = {};
+    fields[g.m.ExternalId] = buildIds();
+    await grist.getTable().update({ id: g.rowId, fields });
+    renderTabs(); renderCurrent(); renderResults();
+    setStatus('Source ID: ' + (buildIds() || '(empty)'), 'ok');
+  });
+}
+
+function clearCoords() {
+  const g = guard();
+  if (!g) return;
+  enqueue(async () => {
+    const fields = {};
+    fields[g.m.Latitude] = null;
+    fields[g.m.Longitude] = null;
+    await grist.getTable().update({ id: g.rowId, fields });
+    coords = { lat: null, lon: null };
     renderCurrent();
-    renderResults();
-    setStatus(item ? 'Saved: ' + item.lat + ', ' + item.lon + ' (' + ext + ')' : 'Coordinates cleared', 'ok');
-  } catch (e) {
-    setStatus('Could not save: ' + e.message, 'err');
-  }
+    setStatus('Coordinates cleared (source IDs kept)', 'ok');
+  });
 }
 
 // ---- rendering ----
@@ -234,8 +335,8 @@ function renderTabs() {
   el.textContent = '';
   SOURCES.filter(s => enabledKeys.includes(s.key)).forEach(s => {
     const b = document.createElement('button');
-    b.className = 'tab' + (s.key === activeKey ? ' active' : '');
-    b.textContent = s.label;
+    b.className = 'tab' + (s.key === activeKey ? ' active' : '') + (ids[s.key] ? ' done' : '');
+    b.textContent = (ids[s.key] ? '\u2713 ' : '') + s.label;
     b.onclick = () => { activeKey = s.key; renderTabs(); search(); };
     el.appendChild(b);
   });
@@ -244,26 +345,50 @@ function renderTabs() {
 function renderCurrent() {
   const el = document.getElementById('current');
   el.textContent = '';
-  const title = document.createElement('small');
-  const has = current.lat !== null && current.lon !== null;
-  title.textContent = has ? 'Current: ' : 'No coordinates yet.';
-  el.appendChild(title);
-  if (!has) return;
-  const chip = document.createElement('span');
-  chip.className = 'chip';
-  const a = document.createElement('a');
-  a.href = osmFull(current.lat, current.lon);
-  a.target = '_blank';
-  a.rel = 'noopener';
-  a.textContent = '\uD83D\uDCCD ' + current.lat + ', ' + current.lon + (current.ext ? ' (' + current.ext + ')' : '');
-  attachMapPreview(a, current.ext || 'Current location', current.lat, current.lon);
-  const x = document.createElement('button');
-  x.title = 'Clear coordinates';
-  x.textContent = '\u00d7';
-  x.onclick = () => save(null);
-  chip.appendChild(a);
-  chip.appendChild(x);
-  el.appendChild(chip);
+  const has = coords.lat !== null && coords.lon !== null;
+  const t1 = document.createElement('small');
+  t1.textContent = has ? 'Coordinates: ' : 'No coordinates yet. ';
+  el.appendChild(t1);
+  if (has) {
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    const a = document.createElement('a');
+    a.href = osmFull(coords.lat, coords.lon);
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = '\uD83D\uDCCD ' + coords.lat + ', ' + coords.lon;
+    attachMapPreview(a, 'Current location', coords.lat, coords.lon);
+    const x = document.createElement('button');
+    x.title = 'Clear coordinates (keeps the source IDs)';
+    x.textContent = '\u00d7';
+    x.onclick = clearCoords;
+    chip.appendChild(a);
+    chip.appendChild(x);
+    el.appendChild(chip);
+  }
+  const have = SOURCES.filter(s => ids[s.key]);
+  if (have.length) {
+    el.appendChild(document.createElement('br'));
+    const t2 = document.createElement('small');
+    t2.textContent = 'Source IDs: ';
+    el.appendChild(t2);
+    have.forEach(s => {
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      const a = document.createElement('a');
+      a.href = s.url(ids[s.key]);
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = s.prefix + ':' + ids[s.key];
+      const x = document.createElement('button');
+      x.title = 'Remove this ID';
+      x.textContent = '\u00d7';
+      x.onclick = () => removeId(s.key);
+      chip.appendChild(a);
+      chip.appendChild(x);
+      el.appendChild(chip);
+    });
+  }
 }
 
 function renderResults() {
@@ -271,7 +396,7 @@ function renderResults() {
   const src = byKey[activeKey];
   lastItems.forEach(item => {
     const li = document.createElement('li');
-    if (current.ext === src.prefix + ':' + item.id) li.className = 'sel';
+    if (ids[activeKey] === item.id) li.className = 'sel';
     const b = document.createElement('b');
     b.textContent = item.label;
     li.appendChild(b);
@@ -299,7 +424,7 @@ function renderResults() {
     const s = document.createElement('small');
     s.textContent = (item.desc ? item.desc + ' \u2022 ' : '') + item.lat + ', ' + item.lon;
     li.appendChild(s);
-    li.onclick = () => save(item);
+    li.onclick = () => selectItem(item);
     resultsEl.appendChild(li);
   });
 }
@@ -333,6 +458,14 @@ async function search() {
 qEl.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 300); });
 
 // ---- Grist events ----
+function readName(rec, m) {
+  let v = rec.Name;
+  if (v === null || v === undefined || v === '') v = rec[m.Name];   // fallback: real column id
+  if (Array.isArray(v)) v = (v[0] === 'L' ? v.slice(1) : v).join(', ');
+  if (v !== null && typeof v === 'object') v = v.display || v.name || '';
+  return v === null || v === undefined ? '' : String(v).trim();
+}
+
 grist.onRecord((rec, m) => {
   if (!rec) {
     currentId = null;
@@ -348,16 +481,20 @@ grist.onRecord((rec, m) => {
   currentId = rec.id;
   const num = v => (v === null || v === undefined || v === '' || !isFinite(Number(v))) ? null : Number(v);
   const lat = num(rec.Latitude), lon = num(rec.Longitude);
-  current = (lat !== null && lon !== null)
-    ? { lat, lon, ext: rec.ExternalId ? String(rec.ExternalId) : '' }
-    : { lat: null, lon: null, ext: '' };
+  coords = (lat !== null && lon !== null) ? { lat, lon } : { lat: null, lon: null };
+  if (pending === 0) parseIds(rec.ExternalId);
+  renderTabs();
   renderCurrent();
-  const name = rec.Name == null ? '' : String(rec.Name);
+  const name = readName(rec, m);
   const rowKey = rec.id + '|' + name;
   if (rowKey !== lastRowKey) {
     lastRowKey = rowKey;
     qEl.value = name;
-    setStatus('Row ' + rec.id + (name ? '' : ' (empty name)'));
+    if (name) {
+      setStatus('Row ' + rec.id + (typeof rec.Name === 'number' ? ' (name is a number: if the column is a Reference, map a Text column instead)' : ''));
+    } else {
+      setStatus('Row ' + rec.id + ': the name column is empty or not readable. Received: ' + JSON.stringify(rec).slice(0, 200), 'err');
+    }
     search();
   } else {
     renderResults();
