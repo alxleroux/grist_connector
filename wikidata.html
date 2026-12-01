@@ -1,0 +1,62 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
+<style>
+  body { font-family: sans-serif; margin: 8px; }
+  li { padding: 6px; cursor: pointer; list-style: none; border-bottom: 1px solid #ddd; }
+  li:hover { background: #eef; }
+  small { color: #666; }
+</style>
+</head>
+<body>
+  <input id="q" placeholder="Search Wikidata..." style="width:100%">
+  <ul id="results"></ul>
+
+<script>
+let currentId = null;
+
+grist.ready({
+  requiredAccess: 'full',
+  columns: [
+    { name: "Name", title: "Name to search" },
+    { name: "WikidataId", title: "Wikidata ID (output)" },
+    { name: "WikidataLabel", title: "Label (output)", optional: true },
+  ],
+});
+
+grist.onRecord(async (rec, mapped) => {
+  if (!mapped) return;
+  currentId = rec.id;
+  document.getElementById('q').value = mapped.Name || '';
+  search(mapped.Name);
+});
+
+document.getElementById('q').addEventListener('input', e => search(e.target.value));
+
+async function search(text) {
+  const ul = document.getElementById('results');
+  if (!text) { ul.innerHTML = ''; return; }
+  const url = 'https://www.wikidata.org/w/api.php?action=wbsearchentities'
+    + '&format=json&origin=*&language=en&limit=10&search=' + encodeURIComponent(text);
+  const data = await (await fetch(url)).json();
+  ul.innerHTML = '';
+  for (const item of data.search || []) {
+    const li = document.createElement('li');
+    li.innerHTML = `<b>${item.label}</b> (${item.id})<br><small>${item.description || ''}</small>`;
+    li.onclick = () => choose(item);
+    ul.appendChild(li);
+  }
+}
+
+async function choose(item) {
+  const fields = grist.mapColumnNames({
+    WikidataId: item.id,
+    WikidataLabel: item.label,
+  });
+  await grist.selectedTable.update({ id: currentId, fields });
+}
+</script>
+</body>
+</html>
