@@ -24,6 +24,7 @@
 
 <script>
 let currentId = null;
+let currentMappings = null;
 const statusEl = document.getElementById('status');
 
 function setStatus(msg, cls) {
@@ -43,7 +44,7 @@ grist.ready({
 const dbg = document.getElementById('debug');
 let recordsInfo = '';
 let recordInfo = 'onRecord not called yet';
-function showDebug() { dbg.textContent = 'DEBUG v1.0\n' + recordsInfo + '\n' + recordInfo; }
+function showDebug() { dbg.textContent = 'DEBUG v1.1\n' + recordsInfo + '\n' + recordInfo; }
 showDebug();
 
 grist.onRecords((recs, mapped) => {
@@ -65,6 +66,7 @@ grist.onRecord((rec, mapped) => {
     return;
   }
   currentId = rec.id;
+  currentMappings = mapped;
   const name = rec.Name == null ? '' : String(rec.Name);
   document.getElementById('q').value = name;
   setStatus('Row id ' + currentId + (name ? '' : ' (empty name)'));
@@ -106,12 +108,11 @@ async function choose(item) {
     return;
   }
   try {
-    const fields = grist.mapColumnNames({
-      WikidataId: item.id,
-      WikidataLabel: item.label,
-    });
-    if (!fields) throw new Error('columns not mapped');
-    await grist.selectedTable.update({ id: currentId, fields });
+    if (!currentMappings || !currentMappings.WikidataId) throw new Error('Wikidata ID column not mapped');
+    const fields = {};
+    fields[currentMappings.WikidataId] = item.id;
+    if (currentMappings.WikidataLabel) fields[currentMappings.WikidataLabel] = item.label || '';
+    await grist.getTable().update({ id: currentId, fields });
     setStatus('Saved ' + item.id + ' in row ' + currentId, 'ok');
   } catch (e) {
     setStatus('Could not save: ' + e.message, 'err');
