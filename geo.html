@@ -1,0 +1,426 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
+<style>
+  body { font-family: sans-serif; margin: 8px; font-size: 14px; }
+  #tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+  .tab { padding: 4px 10px; border: 1px solid #bbb; border-radius: 14px; background: #fff; cursor: pointer; font-size: 13px; }
+  .tab.active { background: #16b378; color: #fff; border-color: #16b378; }
+  #q { width: 100%; box-sizing: border-box; padding: 6px; }
+  #status { margin: 6px 0; padding: 4px 6px; background: #f3f3f3; color: #444; font-size: 12px; }
+  #status.ok { background: #e3f6e3; color: #165c16; }
+  #status.err { background: #fde4e4; color: #8a1c1c; }
+  ul { padding: 0; margin: 0; }
+  li { padding: 6px; cursor: pointer; list-style: none; border-bottom: 1px solid #ddd; }
+  li:hover { background: #eef; }
+  li.sel { background: #e3f6e3; }
+  small { color: #666; }
+  .ico { text-decoration: none; padding: 0 3px; }
+  .ico.page { font-weight: bold; color: #1a73e8; }
+  #current { margin-top: 10px; padding-top: 6px; border-top: 1px dashed #aaa; }
+  .chip { display: inline-block; margin: 2px 4px 2px 0; padding: 3px 8px; background: #e3f6e3; border-radius: 12px; font-size: 12px; }
+  .chip a { color: inherit; text-decoration: none; }
+  .chip a:hover { text-decoration: underline; }
+  .chip button { border: 0; background: none; cursor: pointer; color: #8a1c1c; font-size: 14px; padding: 0 0 0 4px; }
+  #preview { display: none; position: fixed; left: 8px; right: 8px; z-index: 50; background: #fff; border: 1px solid #888;
+             border-radius: 4px; box-shadow: 0 4px 14px rgba(0,0,0,.3); flex-direction: column; overflow: hidden; }
+  #pvHead { display: flex; align-items: center; gap: 8px; padding: 3px 8px; background: #f3f3f3; font-size: 12px; border-bottom: 1px solid #ddd; }
+  #pvTitle { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: bold; }
+  #pvHead a { color: #1a73e8; text-decoration: none; white-space: nowrap; }
+  #pvHead button { border: 0; background: none; cursor: pointer; font-size: 16px; line-height: 1; color: #555; }
+  #pvFrame { flex: 1; width: 100%; border: 0; background: #fff; }
+</style>
+</head>
+<body>
+<div id="main">
+  <div style="text-align:right;font-size:12px;margin-bottom:4px"><small style="color:#999">geo v1</small> <a id="gear" href="#" style="color:#555;text-decoration:none">&#9881; Settings</a></div>
+  <div id="tabs"></div>
+  <input id="q" placeholder="Search a place...">
+  <div id="status">Select a row in the table...</div>
+  <ul id="results"></ul>
+  <div id="current"></div>
+</div>
+<div id="preview">
+  <div id="pvHead"><span id="pvTitle"></span><a id="pvOpen" target="_blank" rel="noopener">Open map &#8599;</a><button id="pvClose" title="Close">&times;</button></div>
+  <iframe id="pvFrame" referrerpolicy="no-referrer" sandbox="allow-same-origin allow-scripts allow-popups"></iframe>
+</div>
+<div id="config" style="display:none">
+  <b>Sources to use</b>
+  <div id="cfgList" style="margin:8px 0"></div>
+  <b>GeoNames username</b>
+  <div style="margin:6px 0">
+    <input id="cfgUser" placeholder="your GeoNames username" style="width:100%;box-sizing:border-box;padding:6px">
+    <small>Free account at geonames.org. After registering, enable "free web services" on your account page. The username is stored in this widget's settings, so people who can open this document can see it.</small>
+  </div>
+  <button id="cfgSave">Save</button> <button id="cfgCancel">Cancel</button>
+  <div id="cfgMsg" style="color:#8a1c1c;font-size:12px;margin-top:6px"></div>
+</div>
+
+<script>
+const LIMIT = 10;
+const LANG = 'en';
+const OSM_DELTA = 0.08;   // size of the map preview, in degrees
+
+function round6(n) { return Math.round(n * 1e6) / 1e6; }
+
+async function getJson(url) {
+  let res;
+  try { res = await fetch(url); }
+  catch (e) { throw new Error('request blocked or unreachable (CORS or network)'); }
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+// ---- sources ----
+async function searchWikidata(q) {
+  const u1 = 'https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&origin=*'
+    + '&language=' + LANG + '&uselang=' + LANG + '&limit=15&search=' + encodeURIComponent(q);
+  const d1 = await getJson(u1);
+  const found = d1.search || [];
+  if (!found.length) return [];
+  const u2 = 'https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&origin=*&props=claims&ids='
+    + found.map(f => f.id).join('|');
+  const d2 = await getJson(u2);
+  const out = [];
+  for (const f of found) {
+    const ent = d2.entities && d2.entities[f.id];
+    const c = ent && ent.claims && ent.claims.P625 && ent.claims.P625[0];
+    const v = c && c.mainsnak && c.mainsnak.datavalue && c.mainsnak.datavalue.value;
+    if (v && typeof v.latitude === 'number' && typeof v.longitude === 'number') {
+      out.push({ id: f.id, label: f.label || f.id, desc: f.description || '', lat: round6(v.latitude), lon: round6(v.longitude) });
+    }
+  }
+  return out.slice(0, LIMIT);
+}
+
+async function searchGeonames(q) {
+  if (!settings.geonamesUser) throw new Error('GeoNames username missing. Open \u2699 Settings.');
+  const url = 'https://secure.geonames.org/searchJSON?maxRows=' + LIMIT
+    + '&q=' + encodeURIComponent(q) + '&username=' + encodeURIComponent(settings.geonamesUser);
+  const d = await getJson(url);
+  if (d.status) throw new Error(d.status.message || 'GeoNames error');
+  return (d.geonames || []).map(g => ({
+    id: String(g.geonameId),
+    label: g.name,
+    desc: [g.fcodeName, g.adminName1, g.countryName].filter(Boolean).join(', '),
+    lat: round6(parseFloat(g.lat)),
+    lon: round6(parseFloat(g.lng)),
+  }));
+}
+
+const SOURCES = [
+  { key: 'geonames', prefix: 'geonames', label: 'GeoNames', search: searchGeonames,
+    url: id => 'https://www.geonames.org/' + id },
+  { key: 'wikidata', prefix: 'wikidata', label: 'Wikidata', search: searchWikidata,
+    url: id => 'https://www.wikidata.org/wiki/' + id },
+];
+const byKey = {};
+SOURCES.forEach(s => byKey[s.key] = s);
+
+function validKeys(list) {
+  return (list || []).map(k => String(k).trim().toLowerCase()).filter(k => byKey[k]);
+}
+
+// ---- state ----
+const params = new URLSearchParams(location.search);
+const urlKeys = validKeys((params.get('sources') || '').split(','));
+const urlUser = params.get('geonames_user') || '';
+const allKeys = SOURCES.map(s => s.key);
+const settings = { geonamesUser: urlUser };
+let enabledKeys = urlKeys.length ? urlKeys : allKeys;
+let activeKey = enabledKeys[0];
+let currentId = null;
+let mappings = null;
+let current = { lat: null, lon: null, ext: '' };
+let lastRowKey = null;
+let lastItems = [];
+let reqToken = 0;
+let timer = null;
+
+const qEl = document.getElementById('q');
+const statusEl = document.getElementById('status');
+const resultsEl = document.getElementById('results');
+
+function setStatus(msg, cls) { statusEl.textContent = msg; statusEl.className = cls || ''; }
+
+grist.ready({
+  requiredAccess: 'full',
+  columns: [
+    { name: 'Name', title: 'Place name to search' },
+    { name: 'Latitude', title: 'Latitude (output)', type: 'Numeric,Any' },
+    { name: 'Longitude', title: 'Longitude (output)', type: 'Numeric,Any' },
+    { name: 'ExternalId', title: 'Source ID (optional output)', optional: true },
+  ],
+  onEditOptions: () => showConfig(true),
+});
+
+// ---- map preview ----
+const pv = document.getElementById('preview');
+const pvFrame = document.getElementById('pvFrame');
+let showTimer = null, hideTimer = null;
+
+function osmEmbed(lat, lon) {
+  const d = OSM_DELTA;
+  return 'https://www.openstreetmap.org/export/embed.html?bbox=' + [lon - d, lat - d, lon + d, lat + d].join(',')
+    + '&layer=mapnik&marker=' + lat + ',' + lon;
+}
+function osmFull(lat, lon) {
+  return 'https://www.openstreetmap.org/?mlat=' + lat + '&mlon=' + lon + '#map=12/' + lat + '/' + lon;
+}
+
+function showPreview(el, title, lat, lon) {
+  const r = el.getBoundingClientRect();
+  const vh = window.innerHeight;
+  const below = vh - r.bottom - 8;
+  const above = r.top - 8;
+  let top, height;
+  if (below >= 180 || below >= above) { height = Math.max(120, Math.min(320, below)); top = r.bottom + 4; }
+  else { height = Math.max(120, Math.min(320, above)); top = Math.max(4, r.top - 4 - height); }
+  pv.style.top = top + 'px';
+  pv.style.height = height + 'px';
+  pv.style.display = 'flex';
+  document.getElementById('pvTitle').textContent = title + '  (' + lat + ', ' + lon + ')';
+  document.getElementById('pvOpen').href = osmFull(lat, lon);
+  const src = osmEmbed(lat, lon);
+  if (pvFrame.getAttribute('src') !== src) pvFrame.src = src;
+}
+
+function hidePreview() {
+  pv.style.display = 'none';
+  pvFrame.removeAttribute('src');
+}
+
+function attachMapPreview(el, title, lat, lon) {
+  el.addEventListener('mouseenter', () => {
+    clearTimeout(hideTimer); clearTimeout(showTimer);
+    showTimer = setTimeout(() => showPreview(el, title, lat, lon), 350);
+  });
+  el.addEventListener('mouseleave', () => {
+    clearTimeout(showTimer);
+    hideTimer = setTimeout(hidePreview, 300);
+  });
+}
+pv.addEventListener('mouseenter', () => clearTimeout(hideTimer));
+pv.addEventListener('mouseleave', () => { hideTimer = setTimeout(hidePreview, 300); });
+document.getElementById('pvClose').onclick = hidePreview;
+
+// ---- saving ----
+async function save(item) {   // item = null clears the coordinates
+  if (currentId == null || !mappings) {
+    setStatus('No row to write to. Link the widget to your table and map the columns.', 'err');
+    return;
+  }
+  const ext = item ? byKey[activeKey].prefix + ':' + item.id : '';
+  try {
+    const fields = {};
+    fields[mappings.Latitude] = item ? item.lat : null;
+    fields[mappings.Longitude] = item ? item.lon : null;
+    if (mappings.ExternalId) fields[mappings.ExternalId] = ext;
+    await grist.getTable().update({ id: currentId, fields });
+    current = { lat: item ? item.lat : null, lon: item ? item.lon : null, ext };
+    renderCurrent();
+    renderResults();
+    setStatus(item ? 'Saved: ' + item.lat + ', ' + item.lon + ' (' + ext + ')' : 'Coordinates cleared', 'ok');
+  } catch (e) {
+    setStatus('Could not save: ' + e.message, 'err');
+  }
+}
+
+// ---- rendering ----
+function renderTabs() {
+  const el = document.getElementById('tabs');
+  el.textContent = '';
+  SOURCES.filter(s => enabledKeys.includes(s.key)).forEach(s => {
+    const b = document.createElement('button');
+    b.className = 'tab' + (s.key === activeKey ? ' active' : '');
+    b.textContent = s.label;
+    b.onclick = () => { activeKey = s.key; renderTabs(); search(); };
+    el.appendChild(b);
+  });
+}
+
+function renderCurrent() {
+  const el = document.getElementById('current');
+  el.textContent = '';
+  const title = document.createElement('small');
+  const has = current.lat !== null && current.lon !== null;
+  title.textContent = has ? 'Current: ' : 'No coordinates yet.';
+  el.appendChild(title);
+  if (!has) return;
+  const chip = document.createElement('span');
+  chip.className = 'chip';
+  const a = document.createElement('a');
+  a.href = osmFull(current.lat, current.lon);
+  a.target = '_blank';
+  a.rel = 'noopener';
+  a.textContent = '\uD83D\uDCCD ' + current.lat + ', ' + current.lon + (current.ext ? ' (' + current.ext + ')' : '');
+  attachMapPreview(a, current.ext || 'Current location', current.lat, current.lon);
+  const x = document.createElement('button');
+  x.title = 'Clear coordinates';
+  x.textContent = '\u00d7';
+  x.onclick = () => save(null);
+  chip.appendChild(a);
+  chip.appendChild(x);
+  el.appendChild(chip);
+}
+
+function renderResults() {
+  resultsEl.textContent = '';
+  const src = byKey[activeKey];
+  lastItems.forEach(item => {
+    const li = document.createElement('li');
+    if (current.ext === src.prefix + ':' + item.id) li.className = 'sel';
+    const b = document.createElement('b');
+    b.textContent = item.label;
+    li.appendChild(b);
+    li.appendChild(document.createTextNode(' (' + item.id + ') '));
+    const page = document.createElement('a');
+    page.className = 'ico page';
+    page.href = src.url(item.id);
+    page.target = '_blank';
+    page.rel = 'noopener';
+    page.title = 'Open in ' + src.label;
+    page.textContent = '\u2197';
+    page.onclick = e => e.stopPropagation();
+    li.appendChild(page);
+    const pin = document.createElement('a');
+    pin.className = 'ico';
+    pin.href = osmFull(item.lat, item.lon);
+    pin.target = '_blank';
+    pin.rel = 'noopener';
+    pin.title = 'Hover to see the map';
+    pin.textContent = '\uD83D\uDCCD';
+    pin.onclick = e => e.stopPropagation();
+    attachMapPreview(pin, item.label, item.lat, item.lon);
+    li.appendChild(pin);
+    li.appendChild(document.createElement('br'));
+    const s = document.createElement('small');
+    s.textContent = (item.desc ? item.desc + ' \u2022 ' : '') + item.lat + ', ' + item.lon;
+    li.appendChild(s);
+    li.onclick = () => save(item);
+    resultsEl.appendChild(li);
+  });
+}
+
+function showMessage(msg) {
+  lastItems = [];
+  resultsEl.textContent = '';
+  if (msg) { const li = document.createElement('li'); li.style.cursor = 'default'; li.textContent = msg; resultsEl.appendChild(li); }
+}
+
+// ---- search ----
+async function search() {
+  const text = qEl.value.trim();
+  const src = byKey[activeKey];
+  const token = ++reqToken;
+  hidePreview();
+  if (!text) { showMessage(''); return; }
+  showMessage('Searching ' + src.label + '...');
+  try {
+    const items = await src.search(text);
+    if (token !== reqToken) return;
+    if (!items.length) { showMessage('No place with coordinates found in ' + src.label + '.'); return; }
+    lastItems = items;
+    renderResults();
+  } catch (e) {
+    if (token !== reqToken) return;
+    showMessage('');
+    setStatus(src.label + ' search failed: ' + e.message, 'err');
+  }
+}
+qEl.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 300); });
+
+// ---- Grist events ----
+grist.onRecord((rec, m) => {
+  if (!rec) {
+    currentId = null;
+    setStatus('No row selected. Link this widget to your table with "Select By".', 'err');
+    return;
+  }
+  if (!m || !m.Name || !m.Latitude || !m.Longitude) {
+    currentId = null;
+    setStatus('Columns are not mapped (see Visible columns in the creator panel).', 'err');
+    return;
+  }
+  mappings = m;
+  currentId = rec.id;
+  const num = v => (v === null || v === undefined || v === '' || !isFinite(Number(v))) ? null : Number(v);
+  const lat = num(rec.Latitude), lon = num(rec.Longitude);
+  current = (lat !== null && lon !== null)
+    ? { lat, lon, ext: rec.ExternalId ? String(rec.ExternalId) : '' }
+    : { lat: null, lon: null, ext: '' };
+  renderCurrent();
+  const name = rec.Name == null ? '' : String(rec.Name);
+  const rowKey = rec.id + '|' + name;
+  if (rowKey !== lastRowKey) {
+    lastRowKey = rowKey;
+    qEl.value = name;
+    setStatus('Row ' + rec.id + (name ? '' : ' (empty name)'));
+    search();
+  } else {
+    renderResults();
+  }
+});
+
+grist.onOptions(opts => {
+  const saved = validKeys(opts && Array.isArray(opts.sources) ? opts.sources : []);
+  enabledKeys = saved.length ? saved : (urlKeys.length ? urlKeys : allKeys);
+  settings.geonamesUser = (opts && typeof opts.geonamesUser === 'string' && opts.geonamesUser) ? opts.geonamesUser : urlUser;
+  if (!enabledKeys.includes(activeKey)) activeKey = enabledKeys[0];
+  renderTabs();
+  search();
+});
+
+// ---- settings view ----
+function showConfig(on) {
+  document.getElementById('main').style.display = on ? 'none' : '';
+  document.getElementById('config').style.display = on ? '' : 'none';
+  hidePreview();
+  if (!on) return;
+  const list = document.getElementById('cfgList');
+  list.textContent = '';
+  SOURCES.forEach(s => {
+    const label = document.createElement('label');
+    label.style.display = 'block';
+    label.style.margin = '4px 0';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = s.key;
+    cb.checked = enabledKeys.includes(s.key);
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode(' ' + s.label));
+    list.appendChild(label);
+  });
+  document.getElementById('cfgUser').value = settings.geonamesUser || '';
+  document.getElementById('cfgMsg').textContent = '';
+}
+
+document.getElementById('gear').onclick = e => { e.preventDefault(); showConfig(true); };
+document.getElementById('cfgCancel').onclick = () => showConfig(false);
+document.getElementById('cfgSave').onclick = async () => {
+  const keys = Array.from(document.querySelectorAll('#cfgList input:checked')).map(c => c.value);
+  const user = document.getElementById('cfgUser').value.trim();
+  const msg = document.getElementById('cfgMsg');
+  if (!keys.length) { msg.textContent = 'Select at least one source.'; return; }
+  if (keys.includes('geonames') && !user) { msg.textContent = 'GeoNames needs a username.'; return; }
+  try {
+    await grist.setOption('sources', keys);
+    await grist.setOption('geonamesUser', user);
+    enabledKeys = keys;
+    settings.geonamesUser = user;
+    if (!enabledKeys.includes(activeKey)) activeKey = enabledKeys[0];
+    renderTabs();
+    showConfig(false);
+    search();
+  } catch (e) {
+    msg.textContent = 'Could not save: ' + e.message;
+  }
+};
+
+renderTabs();
+renderCurrent();
+</script>
+</body>
+</html>
