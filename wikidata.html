@@ -19,6 +19,7 @@
   <input id="q" placeholder="Search Wikidata...">
   <div id="status">Select a row in the table...</div>
   <ul id="results"></ul>
+  <pre id="debug" style="font-size:11px;color:#555;white-space:pre-wrap;border-top:1px dashed #aaa;margin-top:10px;padding-top:6px"></pre>
 
 <script>
 let currentId = null;
@@ -38,7 +39,20 @@ grist.ready({
   ],
 });
 
+const dbg = document.getElementById('debug');
+let recordsInfo = '';
+let recordInfo = 'onRecord not called yet';
+function showDebug() { dbg.textContent = 'DEBUG\n' + recordsInfo + '\n' + recordInfo; }
+showDebug();
+
+grist.onRecords((recs, mapped) => {
+  recordsInfo = 'onRecords: ' + (recs ? recs.length : 'null') + ' rows, mapped=' + (mapped ? 'yes' : 'NO');
+  showDebug();
+});
+
 grist.onRecord((rec, mapped) => {
+  recordInfo = 'onRecord: rec=' + JSON.stringify(rec) + '\nmapped=' + JSON.stringify(mapped);
+  showDebug();
   if (!rec) {
     currentId = null;
     setStatus('No row selected. Link this widget to your table with "Select By".', 'err');
