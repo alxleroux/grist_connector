@@ -65,7 +65,7 @@ grist.onRecord((rec, mapped) => {
     return;
   }
   currentId = rec.id;
-  const name = mapped.Name == null ? '' : String(mapped.Name);
+  const name = rec.Name == null ? '' : String(rec.Name);
   document.getElementById('q').value = name;
   setStatus('Row id ' + currentId + (name ? '' : ' (empty name)'));
   search(name);
