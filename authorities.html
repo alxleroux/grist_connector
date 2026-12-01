@@ -1,0 +1,276 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
+<style>
+  body { font-family: sans-serif; margin: 8px; font-size: 14px; }
+  #tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+  .tab { padding: 4px 10px; border: 1px solid #bbb; border-radius: 14px; background: #fff; cursor: pointer; font-size: 13px; }
+  .tab.active { background: #16b378; color: #fff; border-color: #16b378; }
+  .tab.done:not(.active) { border-color: #16b378; color: #0b7a52; }
+  #q { width: 100%; box-sizing: border-box; padding: 6px; }
+  #status { margin: 6px 0; padding: 4px 6px; background: #f3f3f3; color: #444; font-size: 12px; }
+  #status.ok { background: #e3f6e3; color: #165c16; }
+  #status.err { background: #fde4e4; color: #8a1c1c; }
+  ul { padding: 0; margin: 0; }
+  li { padding: 6px; cursor: pointer; list-style: none; border-bottom: 1px solid #ddd; }
+  li:hover { background: #eef; }
+  li.sel { background: #e3f6e3; }
+  small { color: #666; }
+  #chips { margin-top: 10px; padding-top: 6px; border-top: 1px dashed #aaa; }
+  .chip { display: inline-block; margin: 2px 4px 2px 0; padding: 3px 8px; background: #e3f6e3; border-radius: 12px; font-size: 12px; }
+  .chip a { color: inherit; text-decoration: none; }
+  .chip a:hover { text-decoration: underline; }
+  .chip button { border: 0; background: none; cursor: pointer; color: #8a1c1c; font-size: 14px; padding: 0 0 0 4px; }
+</style>
+</head>
+<body>
+  <div id="tabs"></div>
+  <input id="q" placeholder="Search...">
+  <div id="status">Select a row in the table...</div>
+  <ul id="results"></ul>
+  <div id="chips"></div>
+
+<script>
+const LANG = 'en';   // Wikidata search language
+const LIMIT = 10;    // results per search
+
+function lastSegment(s) { return String(s).replace(/\/+$/, '').split('/').pop(); }
+
+async function getJson(url) {
+  let res;
+  try { res = await fetch(url); }
+  catch (e) { throw new Error('request blocked or unreachable (CORS or network)'); }
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+async function searchWikidata(q) {
+  const url = 'https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&origin=*'
+    + '&language=' + LANG + '&uselang=' + LANG + '&limit=' + LIMIT + '&search=' + encodeURIComponent(q);
+  const data = await getJson(url);
+  return (data.search || []).map(i => ({ id: i.id, label: i.label || i.id, desc: i.description || '' }));
+}
+
+async function searchGnd(q) {
+  const url = 'https://lobid.org/gnd/search?format=json:suggest&size=' + LIMIT + '&q=' + encodeURIComponent(q);
+  const data = await getJson(url);
+  return data.map(i => ({ id: lastSegment(i.id), label: i.label || i.id, desc: i.category || '' }));
+}
+
+function searchGetty(type) {
+  return async q => {
+    const queries = { q0: { query: q, type: '/' + type, limit: LIMIT } };
+    const url = 'https://services.getty.edu/vocab/reconcile/?queries=' + encodeURIComponent(JSON.stringify(queries));
+    const data = await getJson(url);
+    const results = (data.q0 && data.q0.result) || [];
+    return results.map(r => {
+      const t = Array.isArray(r.type) ? r.type[0] : r.type;
+      const tname = t && typeof t === 'object' ? (t.name || '') : (t || '');
+      return { id: lastSegment(r.id), label: r.name || r.id, desc: tname || r.description || '' };
+    });
+  };
+}
+
+const SOURCES = [
+  { key: 'wikidata', prefix: 'wikidata', label: 'Wikidata', search: searchWikidata,
+    url: id => 'https://www.wikidata.org/wiki/' + id },
+  { key: 'gnd', prefix: 'GND', label: 'GND', search: searchGnd,
+    url: id => 'https://d-nb.info/gnd/' + id },
+  { key: 'ulan', prefix: 'ULAN', label: 'Getty ULAN (artists)', search: searchGetty('ulan'),
+    url: id => 'https://vocab.getty.edu/page/ulan/' + id },
+  { key: 'aat', prefix: 'AAT', label: 'Getty AAT (concepts)', search: searchGetty('aat'),
+    url: id => 'https://vocab.getty.edu/page/aat/' + id },
+  { key: 'tgn', prefix: 'TGN', label: 'Getty TGN (places)', search: searchGetty('tgn'),
+    url: id => 'https://vocab.getty.edu/page/tgn/' + id },
+];
+const byKey = {};
+SOURCES.forEach(s => byKey[s.key] = s);
+
+let selected = {};       // key -> id
+let extra = [];          // values with unknown prefixes, kept untouched
+let activeKey = 'wikidata';
+let currentId = null;
+let mappings = null;
+let lastRowKey = null;
+let lastItems = [];
+let reqToken = 0;
+let timer = null;
+
+const qEl = document.getElementById('q');
+const statusEl = document.getElementById('status');
+const resultsEl = document.getElementById('results');
+
+function setStatus(msg, cls) { statusEl.textContent = msg; statusEl.className = cls || ''; }
+
+grist.ready({
+  requiredAccess: 'full',
+  columns: [
+    { name: "Name", title: "Name to search" },
+    { name: "ExternalId", title: "external_id (output)" },
+  ],
+});
+
+// ---- value parsing / building ----
+function parseValue(v) {
+  selected = {};
+  extra = [];
+  if (!v) return;
+  String(v).split(/[,;]/).map(p => p.trim()).filter(Boolean).forEach(part => {
+    const m = part.match(/^([^:]+):(.+)$/);
+    const src = m && SOURCES.find(s => s.prefix.toLowerCase() === m[1].trim().toLowerCase());
+    if (src) selected[src.key] = m[2].trim();
+    else extra.push(part);
+  });
+}
+
+function buildValue() {
+  const parts = SOURCES.filter(s => selected[s.key]).map(s => s.prefix + ':' + selected[s.key]);
+  return parts.concat(extra).join(', ');
+}
+
+async function persist() {
+  if (currentId == null || !mappings || !mappings.ExternalId) {
+    setStatus('No row to write to. Link the widget to your table and map the columns.', 'err');
+    return;
+  }
+  const value = buildValue();
+  try {
+    const fields = {};
+    fields[mappings.ExternalId] = value;
+    await grist.getTable().update({ id: currentId, fields });
+    setStatus('Saved: ' + (value || '(empty)'), 'ok');
+  } catch (e) {
+    setStatus('Could not save: ' + e.message, 'err');
+  }
+}
+
+// ---- rendering ----
+function renderTabs() {
+  const el = document.getElementById('tabs');
+  el.textContent = '';
+  SOURCES.forEach(s => {
+    const b = document.createElement('button');
+    b.className = 'tab' + (s.key === activeKey ? ' active' : '') + (selected[s.key] ? ' done' : '');
+    b.textContent = (selected[s.key] ? '\u2713 ' : '') + s.label;
+    b.onclick = () => { activeKey = s.key; renderTabs(); search(); };
+    el.appendChild(b);
+  });
+}
+
+function renderChips() {
+  const el = document.getElementById('chips');
+  el.textContent = '';
+  const title = document.createElement('small');
+  const any = SOURCES.some(s => selected[s.key]);
+  title.textContent = any ? 'Validated: ' : 'Nothing validated yet.';
+  el.appendChild(title);
+  SOURCES.filter(s => selected[s.key]).forEach(s => {
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    const a = document.createElement('a');
+    a.href = s.url(selected[s.key]);
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = s.prefix + ':' + selected[s.key];
+    const x = document.createElement('button');
+    x.title = 'Remove';
+    x.textContent = '\u00d7';
+    x.onclick = () => { delete selected[s.key]; renderTabs(); renderChips(); renderResults(); persist(); };
+    chip.appendChild(a);
+    chip.appendChild(x);
+    el.appendChild(chip);
+  });
+}
+
+function renderResults() {
+  resultsEl.textContent = '';
+  lastItems.forEach(item => {
+    const li = document.createElement('li');
+    if (selected[activeKey] === item.id) li.className = 'sel';
+    const b = document.createElement('b');
+    b.textContent = item.label;
+    li.appendChild(b);
+    li.appendChild(document.createTextNode(' (' + item.id + ')'));
+    if (item.desc) {
+      li.appendChild(document.createElement('br'));
+      const s = document.createElement('small');
+      s.textContent = item.desc;
+      li.appendChild(s);
+    }
+    li.onclick = () => choose(item);
+    resultsEl.appendChild(li);
+  });
+}
+
+function showMessage(msg) {
+  lastItems = [];
+  resultsEl.textContent = '';
+  if (msg) { const li = document.createElement('li'); li.style.cursor = 'default'; li.textContent = msg; resultsEl.appendChild(li); }
+}
+
+// ---- search ----
+async function search() {
+  const text = qEl.value.trim();
+  const src = byKey[activeKey];
+  const token = ++reqToken;
+  if (!text) { showMessage(''); return; }
+  showMessage('Searching ' + src.label + '...');
+  try {
+    const items = await src.search(text);
+    if (token !== reqToken) return;
+    if (!items.length) { showMessage('No match found in ' + src.label + '.'); return; }
+    lastItems = items;
+    renderResults();
+  } catch (e) {
+    if (token !== reqToken) return;
+    showMessage('');
+    setStatus(src.label + ' search failed: ' + e.message, 'err');
+  }
+}
+
+qEl.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 300); });
+
+function choose(item) {
+  selected[activeKey] = item.id;
+  renderTabs();
+  renderChips();
+  renderResults();
+  persist();
+}
+
+// ---- Grist events ----
+grist.onRecord((rec, m) => {
+  if (!rec) {
+    currentId = null;
+    setStatus('No row selected. Link this widget to your table with "Select By".', 'err');
+    return;
+  }
+  if (!m || !m.Name || !m.ExternalId) {
+    currentId = null;
+    setStatus('Columns are not mapped (see Visible columns in the creator panel).', 'err');
+    return;
+  }
+  mappings = m;
+  currentId = rec.id;
+  parseValue(rec.ExternalId);
+  renderTabs();
+  renderChips();
+  const name = rec.Name == null ? '' : String(rec.Name);
+  const rowKey = rec.id + '|' + name;
+  if (rowKey !== lastRowKey) {
+    lastRowKey = rowKey;
+    qEl.value = name;
+    setStatus('Row ' + rec.id + (name ? '' : ' (empty name)'));
+    search();
+  } else {
+    renderResults();
+  }
+});
+
+renderTabs();
+renderChips();
+</script>
+</body>
+</html>
