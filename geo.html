@@ -181,6 +181,19 @@ const qEl = document.getElementById('q');
 const statusEl = document.getElementById('status');
 const resultsEl = document.getElementById('results');
 
+// Read a mapped field from a record. Works whether Grist gives the record keyed by
+// widget field names (mapped) or by the real column ids (raw).
+function val(rec, m, key) {
+  const col = m && m[key];
+  if (col && col !== key && Object.prototype.hasOwnProperty.call(rec, col)) return rec[col];
+  return rec[key];
+}
+function nameText(v) {
+  if (Array.isArray(v)) v = (v[0] === 'L' ? v.slice(1) : v).join(', ');
+  if (v !== null && typeof v === 'object') v = v.display || v.name || '';
+  return v === null || v === undefined ? '' : String(v).trim();
+}
+
 function setStatus(msg, cls) { statusEl.textContent = msg; statusEl.className = cls || ''; }
 
 grist.ready({
@@ -213,7 +226,7 @@ function buildIds() {
 async function readIds(rowId, col) {
   const fresh = await grist.fetchSelectedRecord(rowId);
   let raw = null;
-  if (fresh) raw = fresh.ExternalId !== undefined ? fresh.ExternalId : fresh[col];
+  if (fresh) raw = val(fresh, { ExternalId: col }, 'ExternalId');
   parseIds(raw);
 }
 
@@ -458,14 +471,6 @@ async function search() {
 qEl.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 300); });
 
 // ---- Grist events ----
-function readName(rec, m) {
-  let v = rec.Name;
-  if (v === null || v === undefined || v === '') v = rec[m.Name];   // fallback: real column id
-  if (Array.isArray(v)) v = (v[0] === 'L' ? v.slice(1) : v).join(', ');
-  if (v !== null && typeof v === 'object') v = v.display || v.name || '';
-  return v === null || v === undefined ? '' : String(v).trim();
-}
-
 grist.onRecord((rec, m) => {
   if (!rec) {
     currentId = null;
@@ -480,18 +485,19 @@ grist.onRecord((rec, m) => {
   mappings = m;
   currentId = rec.id;
   const num = v => (v === null || v === undefined || v === '' || !isFinite(Number(v))) ? null : Number(v);
-  const lat = num(rec.Latitude), lon = num(rec.Longitude);
+  const lat = num(val(rec, m, 'Latitude')), lon = num(val(rec, m, 'Longitude'));
   coords = (lat !== null && lon !== null) ? { lat, lon } : { lat: null, lon: null };
-  if (pending === 0) parseIds(rec.ExternalId);
+  if (pending === 0) parseIds(val(rec, m, 'ExternalId'));
   renderTabs();
   renderCurrent();
-  const name = readName(rec, m);
+  const rawName = val(rec, m, 'Name');
+  const name = nameText(rawName);
   const rowKey = rec.id + '|' + name;
   if (rowKey !== lastRowKey) {
     lastRowKey = rowKey;
     qEl.value = name;
     if (name) {
-      setStatus('Row ' + rec.id + (typeof rec.Name === 'number' ? ' (name is a number: if the column is a Reference, map a Text column instead)' : ''));
+      setStatus('Row ' + rec.id + (typeof rawName === 'number' ? ' (name is a number: if the column is a Reference, map a Text column instead)' : ''));
     } else {
       setStatus('Row ' + rec.id + ': the name column is empty or not readable. Received: ' + JSON.stringify(rec).slice(0, 200), 'err');
     }
