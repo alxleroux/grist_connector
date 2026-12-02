@@ -131,6 +131,19 @@ const qEl = document.getElementById('q');
 const statusEl = document.getElementById('status');
 const resultsEl = document.getElementById('results');
 
+// Read a mapped field from a record. Works whether Grist gives the record keyed by
+// widget field names (mapped) or by the real column ids (raw).
+function val(rec, m, key) {
+  const col = m && m[key];
+  if (col && col !== key && Object.prototype.hasOwnProperty.call(rec, col)) return rec[col];
+  return rec[key];
+}
+function nameText(v) {
+  if (Array.isArray(v)) v = (v[0] === 'L' ? v.slice(1) : v).join(', ');
+  if (v !== null && typeof v === 'object') v = v.display || v.name || '';
+  return v === null || v === undefined ? '' : String(v).trim();
+}
+
 function setStatus(msg, cls) { statusEl.textContent = msg; statusEl.className = cls || ''; }
 
 grist.ready({
@@ -180,7 +193,7 @@ async function doChange(rowId, col, key, id) {
     // Re-read the current cell so previous values are never lost
     const fresh = await grist.fetchSelectedRecord(rowId);
     let current = null;
-    if (fresh) current = fresh.ExternalId !== undefined ? fresh.ExternalId : fresh[col];
+    if (fresh) current = val(fresh, { ExternalId: col }, 'ExternalId');
     parseValue(current);
     if (id) selected[key] = id; else delete selected[key];
     const value = buildValue();
@@ -350,15 +363,16 @@ grist.onRecord((rec, m) => {
   }
   mappings = m;
   currentId = rec.id;
-  if (pending === 0) parseValue(rec.ExternalId);
+  if (pending === 0) parseValue(val(rec, m, 'ExternalId'));
   renderTabs();
   renderChips();
-  const name = rec.Name == null ? '' : String(rec.Name);
+  const name = nameText(val(rec, m, 'Name'));
   const rowKey = rec.id + '|' + name;
   if (rowKey !== lastRowKey) {
     lastRowKey = rowKey;
     qEl.value = name;
-    setStatus('Row ' + rec.id + (name ? '' : ' (empty name)'));
+    if (name) setStatus('Row ' + rec.id);
+    else setStatus('Row ' + rec.id + ': the name column is empty or not readable. Received: ' + JSON.stringify(rec).slice(0, 200), 'err');
     search();
   } else {
     renderResults();
