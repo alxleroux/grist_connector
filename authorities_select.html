@@ -10,7 +10,7 @@
   .tab.active { background: #16b378; color: #fff; border-color: #16b378; }
   .tab.done:not(.active) { border-color: #16b378; color: #0b7a52; }
   #q { width: 100%; box-sizing: border-box; padding: 6px; }
-  #status { margin: 6px 0; padding: 4px 6px; background: #f3f3f3; color: #444; font-size: 12px; }
+  #status { margin: 6px 0; padding: 4px 6px; background: #f3f3f3; color: #444; font-size: 12px; word-break: break-word; }
   #status.ok { background: #e3f6e3; color: #165c16; }
   #status.err { background: #fde4e4; color: #8a1c1c; }
   ul { padding: 0; margin: 0; }
@@ -30,24 +30,31 @@
   #pvHead a { color: #1a73e8; text-decoration: none; white-space: nowrap; }
   #pvHead button { border: 0; background: none; cursor: pointer; font-size: 16px; line-height: 1; color: #555; }
   #pvFrame { flex: 1; width: 100%; border: 0; background: #fff; }
+  #pvText { display: none; flex: 1; overflow: auto; padding: 8px; font-size: 13px; white-space: pre-wrap; background: #fff; }
 </style>
 </head>
 <body>
 <div id="main">
-  <div style="text-align:right;font-size:12px;margin-bottom:4px"><small style="color:#999">v6</small> <a id="gear" href="#" style="color:#555;text-decoration:none">⚙ Sources</a></div>
+  <div style="text-align:right;font-size:12px;margin-bottom:4px"><small style="color:#999">v7</small> <a id="gear" href="#" style="color:#555;text-decoration:none">⚙ Sources</a></div>
   <div id="tabs"></div>
+  <div id="crmOpts" style="display:none;margin-bottom:6px;font-size:12px">Show: <select id="crmKind"><option value="all">classes and properties</option><option value="class">classes only</option><option value="property">properties only</option></select></div>
   <input id="q" placeholder="Search...">
   <div id="status">Select a row in the table...</div>
   <ul id="results"></ul>
   <div id="chips"></div>
 </div>
 <div id="preview">
-  <div id="pvHead"><span id="pvTitle"></span><small style="color:#888">blank? site blocks embedding</small><a id="pvOpen" target="_blank" rel="noopener">Open ↗</a><button id="pvClose" title="Close">×</button></div>
+  <div id="pvHead"><span id="pvTitle"></span><small id="pvNote" style="color:#888">blank? site blocks embedding</small><a id="pvOpen" target="_blank" rel="noopener">Open ↗</a><button id="pvClose" title="Close">×</button></div>
+  <div id="pvText"></div>
   <iframe id="pvFrame" referrerpolicy="no-referrer" sandbox="allow-same-origin allow-scripts allow-popups"></iframe>
 </div>
 <div id="config" style="display:none">
   <b>Sources to use</b>
   <div id="cfgList" style="margin:8px 0"></div>
+  <b>CIDOC-CRM file URL</b> <small>(optional)</small>
+  <div style="margin:6px 0">
+    <input id="cfgCrm" placeholder="default: cidoc_crm.rdf next to this widget" style="width:100%;box-sizing:border-box;padding:6px">
+  </div>
   <button id="cfgSave">Save</button> <button id="cfgCancel">Cancel</button>
   <div id="cfgMsg" style="color:#8a1c1c;font-size:12px;margin-top:6px"></div>
 </div>
@@ -93,6 +100,122 @@ function searchGetty(type) {
   };
 }
 
+// ---- CIDOC-CRM (classes and properties, searched locally in the RDFS file) ----
+const CRM_LIMIT = 30;
+const CRM_FALLBACK = 'https://gitlab.isl.ics.forth.gr/cidoc-crm/cidoc_crm_rdf/-/raw/master/7.1.3/CIDOC_CRM_v7.1.3.rdf';
+const NS_RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
+const NS_RDFS = 'http://www.w3.org/2000/01/rdf-schema#';
+const NS_XML = 'http://www.w3.org/XML/1998/namespace';
+let crmIndex = null;
+let crmByCode = {};
+let crmLoading = null;
+const crmSettings = { url: '' };
+
+function pickLang(list) {
+  let en = null, any = null;
+  for (const e of list) {
+    const lang = (e.getAttributeNS(NS_XML, 'lang') || e.getAttribute('xml:lang') || '').toLowerCase();
+    if (lang === 'en' && !en) en = e;
+    if (!any) any = e;
+  }
+  return en || any;
+}
+
+function parseCrm(xmlText) {
+  const doc = new DOMParser().parseFromString(xmlText.replace(/^\uFEFF/, ''), 'application/xml');
+  if (doc.getElementsByTagName('parsererror').length) throw new Error('invalid RDF/XML');
+  const out = [];
+  const add = (el, kind) => {
+    const about = el.getAttributeNS(NS_RDF, 'about') || el.getAttribute('rdf:about') || '';
+    const name = lastSegment(about);
+    if (!name) return;
+    const labelEl = pickLang(el.getElementsByTagNameNS(NS_RDFS, 'label'));
+    const commentEl = pickLang(el.getElementsByTagNameNS(NS_RDFS, 'comment'));
+    const res = tag => {
+      const n = el.getElementsByTagNameNS(NS_RDFS, tag)[0];
+      return n ? lastSegment(n.getAttributeNS(NS_RDF, 'resource') || n.getAttribute('rdf:resource') || '') : '';
+    };
+    out.push({
+      id: name.split('_')[0],
+      kind,
+      uri: about.indexOf('http') === 0 ? about : 'http://www.cidoc-crm.org/cidoc-crm/' + name,
+      label: labelEl ? labelEl.textContent.trim() : name.replace(/_/g, ' '),
+      comment: commentEl ? commentEl.textContent.trim() : '',
+      domain: res('domain'),
+      range: res('range'),
+    });
+  };
+  Array.from(doc.getElementsByTagNameNS(NS_RDFS, 'Class')).forEach(e => add(e, 'class'));
+  Array.from(doc.getElementsByTagNameNS(NS_RDF, 'Property')).forEach(e => add(e, 'property'));
+  const byCode = {};
+  out.forEach(e => byCode[e.id] = e);
+  const nice = n => { const t = n && byCode[n.split('_')[0]]; return t ? t.label : (n || '').replace(/_/g, ' '); };
+  out.forEach(e => { e.domainLabel = nice(e.domain); e.rangeLabel = nice(e.range); });
+  crmByCode = byCode;
+  return out;
+}
+
+async function loadCrm() {
+  if (crmIndex) return crmIndex;
+  if (!crmLoading) {
+    crmLoading = (async () => {
+      const urls = [];
+      if (crmSettings.url) urls.push(crmSettings.url);
+      urls.push(new URL('cidoc_crm.rdf', location.href).href);
+      urls.push(CRM_FALLBACK);
+      for (const url of urls) {
+        try {
+          const res = await fetch(url);
+          if (!res.ok) continue;
+          const idx = parseCrm(await res.text());
+          if (idx.length) { crmIndex = idx; return idx; }
+        } catch (e) { /* try the next location */ }
+      }
+      throw new Error('CIDOC-CRM file not found. Save CIDOC_CRM_v7.1.3.rdf (from gitlab.isl.ics.forth.gr/cidoc-crm/cidoc_crm_rdf) next to this widget as cidoc_crm.rdf, or set its URL in Settings.');
+    })().finally(() => { crmLoading = null; });
+  }
+  return crmLoading;
+}
+
+function crmText(e) {
+  const head = e.label + '\n' + (e.kind === 'class' ? 'Class' : 'Property');
+  const link = e.kind === 'property' && (e.domainLabel || e.rangeLabel) ? '\nDomain: ' + e.domainLabel + '\nRange: ' + e.rangeLabel : '';
+  return head + link + (e.comment ? '\n\n' + e.comment : '');
+}
+
+function crmDesc(e) {
+  const kind = e.kind === 'class' ? 'Class' : 'Property';
+  const link = e.kind === 'property' && e.domainLabel ? ' \u2022 ' + e.domainLabel + ' \u2192 ' + e.rangeLabel : '';
+  const note = e.comment ? ' \u2022 ' + e.comment.replace(/\s+/g, ' ').slice(0, 90) + (e.comment.length > 90 ? '\u2026' : '') : '';
+  return kind + link + note;
+}
+
+async function searchCrm(q) {
+  const idx = await loadCrm();
+  const kind = document.getElementById('crmKind').value;
+  const t = q.trim().toLowerCase();
+  if (!t) return [];
+  const tokens = t.split(/\s+/);
+  const scored = [];
+  for (const e of idx) {
+    if (kind !== 'all' && e.kind !== kind) continue;
+    const code = e.id.toLowerCase();
+    const name = e.label.toLowerCase().replace(/^[ep]\d+i?\s+/, '');
+    const full = name + ' ' + e.comment.toLowerCase();
+    let sc = null;
+    if (code === t) sc = 0;
+    else if (/^[ep]\d+i?$/.test(t) && code.startsWith(t)) sc = 1;
+    else if (name === t) sc = 2;
+    else if (name.startsWith(t)) sc = 3;
+    else if (tokens.every(k => name.includes(k))) sc = 4;
+    else if (tokens.every(k => full.includes(k))) sc = 5;
+    if (sc !== null) scored.push({ sc, e });
+  }
+  const num = e => parseInt(e.id.replace(/^\D+/, ''), 10) || 0;
+  scored.sort((a, b) => a.sc - b.sc || (a.e.kind === b.e.kind ? 0 : a.e.kind === 'class' ? -1 : 1) || num(a.e) - num(b.e) || a.e.id.localeCompare(b.e.id));
+  return scored.slice(0, CRM_LIMIT).map(({ e }) => ({ id: e.id, label: e.label, desc: crmDesc(e), text: crmText(e) }));
+}
+
 const SOURCES = [
   { key: 'wikidata', prefix: 'wikidata', label: 'Wikidata', search: searchWikidata,
     url: id => 'https://www.wikidata.org/wiki/' + id },
@@ -104,6 +227,8 @@ const SOURCES = [
     url: id => 'https://vocab.getty.edu/page/aat/' + id },
   { key: 'tgn', prefix: 'TGN', label: 'Getty TGN (places)', search: searchGetty('tgn'),
     url: id => 'https://vocab.getty.edu/page/tgn/' + id },
+  { key: 'crm', prefix: 'CRM', label: 'CIDOC-CRM', search: searchCrm,
+    url: id => crmByCode[id] ? crmByCode[id].uri : 'https://cidoc-crm.org/' },
 ];
 const byKey = {};
 SOURCES.forEach(s => byKey[s.key] = s);
@@ -122,6 +247,8 @@ function validKeys(list) {
   return (list || []).map(k => String(k).trim().toLowerCase()).filter(k => byKey[k]);
 }
 const urlParam = new URLSearchParams(location.search).get('sources');
+const urlCrm = new URLSearchParams(location.search).get('crm_url') || '';
+crmSettings.url = urlCrm;
 const urlKeys = validKeys(urlParam ? urlParam.split(',') : []);
 const allKeys = SOURCES.map(s => s.key);
 let enabledKeys = urlKeys.length ? urlKeys : allKeys;
@@ -212,7 +339,7 @@ const pv = document.getElementById('preview');
 const pvFrame = document.getElementById('pvFrame');
 let showTimer = null, hideTimer = null;
 
-function showPreview(a, title) {
+function showPreview(a, title, text) {
   const r = a.getBoundingClientRect();
   const vh = window.innerHeight;
   const below = vh - r.bottom - 8;
@@ -225,7 +352,19 @@ function showPreview(a, title) {
   pv.style.display = 'flex';
   document.getElementById('pvTitle').textContent = title;
   document.getElementById('pvOpen').href = a.href;
-  if (pvFrame.getAttribute('src') !== a.href) pvFrame.src = a.href;
+  const box = document.getElementById('pvText');
+  if (text) {
+    box.textContent = text;
+    box.style.display = 'block';
+    pvFrame.style.display = 'none';
+    pvFrame.removeAttribute('src');
+    document.getElementById('pvNote').style.display = 'none';
+  } else {
+    box.style.display = 'none';
+    pvFrame.style.display = '';
+    document.getElementById('pvNote').style.display = '';
+    if (pvFrame.getAttribute('src') !== a.href) pvFrame.src = a.href;
+  }
 }
 
 function hidePreview() {
@@ -233,10 +372,10 @@ function hidePreview() {
   pvFrame.removeAttribute('src');
 }
 
-function attachPreview(link, title) {
+function attachPreview(link, title, textFn) {
   link.addEventListener('mouseenter', () => {
     clearTimeout(hideTimer); clearTimeout(showTimer);
-    showTimer = setTimeout(() => showPreview(link, title), 350);
+    showTimer = setTimeout(() => showPreview(link, title, textFn ? textFn() : null), 350);
   });
   link.addEventListener('mouseleave', () => {
     clearTimeout(showTimer);
@@ -250,6 +389,7 @@ document.getElementById('pvClose').onclick = hidePreview;
 
 // ---- rendering ----
 function renderTabs() {
+  document.getElementById('crmOpts').style.display = activeKey === 'crm' ? '' : 'none';
   const el = document.getElementById('tabs');
   el.textContent = '';
   SOURCES.filter(s => enabledKeys.includes(s.key)).forEach(s => {
@@ -276,7 +416,7 @@ function renderChips() {
     a.target = '_blank';
     a.rel = 'noopener';
     a.textContent = s.prefix + ':' + selected[s.key];
-    attachPreview(a, s.prefix + ':' + selected[s.key]);
+    attachPreview(a, s.prefix + ':' + selected[s.key], s.key === 'crm' ? (() => crmByCode[selected.crm] ? crmText(crmByCode[selected.crm]) : null) : null);
     const x = document.createElement('button');
     x.title = 'Remove';
     x.textContent = '×';
@@ -304,7 +444,7 @@ function renderResults() {
     link.textContent = ' ↗';
     link.style.cssText = 'text-decoration:none;font-weight:bold;color:#1a73e8;padding:0 4px';
     link.onclick = e => e.stopPropagation();
-    attachPreview(link, item.label);
+    attachPreview(link, item.label, item.text ? (() => item.text) : null);
     li.appendChild(link);
     if (item.desc) {
       li.appendChild(document.createElement('br'));
@@ -343,6 +483,7 @@ async function search() {
   }
 }
 
+document.getElementById('crmKind').addEventListener('change', search);
 qEl.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 300); });
 
 function choose(item) {
@@ -364,6 +505,7 @@ grist.onRecord((rec, m) => {
   mappings = m;
   currentId = rec.id;
   if (pending === 0) parseValue(val(rec, m, 'ExternalId'));
+  if (selected.crm && !crmIndex) loadCrm().then(renderChips).catch(() => {});
   renderTabs();
   renderChips();
   const name = nameText(val(rec, m, 'Name'));
@@ -382,6 +524,7 @@ grist.onRecord((rec, m) => {
 grist.onOptions(opts => {
   const saved = validKeys(opts && Array.isArray(opts.sources) ? opts.sources : []);
   enabledKeys = saved.length ? saved : (urlKeys.length ? urlKeys : allKeys);
+  crmSettings.url = (opts && typeof opts.crmUrl === 'string' && opts.crmUrl) ? opts.crmUrl : urlCrm;
   if (!enabledKeys.includes(activeKey)) activeKey = enabledKeys[0];
   renderTabs();
   search();
@@ -405,6 +548,7 @@ function showConfig(on) {
     label.appendChild(document.createTextNode(' ' + s.label));
     list.appendChild(label);
   });
+  document.getElementById('cfgCrm').value = crmSettings.url || '';
   document.getElementById('cfgMsg').textContent = '';
 }
 
@@ -415,6 +559,10 @@ document.getElementById('cfgSave').onclick = async () => {
   if (!keys.length) { document.getElementById('cfgMsg').textContent = 'Select at least one source.'; return; }
   try {
     await grist.setOption('sources', keys);
+    const crmUrl = document.getElementById('cfgCrm').value.trim();
+    await grist.setOption('crmUrl', crmUrl);
+    crmSettings.url = crmUrl;
+    crmIndex = null;
     enabledKeys = keys;
     if (!enabledKeys.includes(activeKey)) activeKey = enabledKeys[0];
     renderTabs();
