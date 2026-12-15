@@ -35,9 +35,9 @@
 </head>
 <body>
 <div id="main">
-  <div style="text-align:right;font-size:12px;margin-bottom:4px"><small style="color:#999">v8</small> <a id="gear" href="#" style="color:#555;text-decoration:none">⚙ Sources</a></div>
+  <div style="text-align:right;font-size:12px;margin-bottom:4px"><small style="color:#999">v9</small> <a id="gear" href="#" style="color:#555;text-decoration:none">⚙ Sources</a></div>
   <div id="tabs"></div>
-  <div id="crmOpts" style="display:none;margin-bottom:6px;font-size:12px">Show: <select id="crmKind"><option value="all">classes and properties</option><option value="class">classes only</option><option value="property">properties only</option></select></div>
+  <div id="crmOpts" style="display:none;margin-bottom:6px;font-size:12px">Show: <select id="crmKind"><option value="all">types/classes and properties</option><option value="class">types/classes only</option><option value="property">properties only</option></select></div>
   <input id="q" placeholder="Search...">
   <div id="status">Select a row in the table...</div>
   <ul id="results"></ul>
@@ -54,6 +54,10 @@
   <b>CIDOC-CRM file URL</b> <small>(optional)</small>
   <div style="margin:6px 0">
     <input id="cfgCrm" placeholder="default: cidoc_crm.rdf next to this widget" style="width:100%;box-sizing:border-box;padding:6px">
+  </div>
+  <b>Linked Art schema folder URL</b> <small>(optional)</small>
+  <div style="margin:6px 0">
+    <input id="cfgLa" placeholder="default: https://linked.art/api/1.0/schema/" style="width:100%;box-sizing:border-box;padding:6px">
   </div>
   <button id="cfgSave">Save</button> <button id="cfgCancel">Cancel</button>
   <div id="cfgMsg" style="color:#8a1c1c;font-size:12px;margin-top:6px"></div>
@@ -348,6 +352,173 @@ async function gettyPreview(type, id) {
   return renderGetty(await fetchGetty(type, id), type, id);
 }
 
+// ---- Linked Art model (types and properties, searched locally in the JSON Schemas) ----
+const LA_FILES = ['abstract', 'concept', 'digital', 'event', 'group', 'person', 'object', 'place', 'provenance', 'set', 'text', 'image'];
+const LA_DOCS = 'https://linked.art/api/1.0/schema_docs/';
+const LA_LIMIT = 30;
+const LA_SKIP = ['@context', 'id'];
+let laIndex = null;
+let laByName = {};
+let laLoading = null;
+const laSettings = { url: '' };
+
+function laClean(t) {
+  return String(t || '')
+    .replace(/\\_/g, '_')
+    .replace(/\n?See:.*$/s, '')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/`/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function laInfo(node, core, local, depth) {
+  const out = { title: '', description: '' };
+  if (!node || typeof node !== 'object' || depth > 3) return out;
+  const generic = t => !t || /^(general|specific)$/i.test(t);
+  const resolve = ref => {
+    let m = String(ref).match(/\$defs\/(.+)$/);
+    if (!m) return null;
+    return (String(ref).indexOf('core.json') === 0 ? core[m[1]] : local[m[1]]) || null;
+  };
+  if (!generic(node.title)) out.title = node.title;
+  const refs = [];
+  if (node.$ref) refs.push(node.$ref);
+  const specific = [];
+  asArr(node.allOf).forEach(x => {
+    if (x.$ref) refs.push(x.$ref);
+    if (!out.title && !generic(x.title)) out.title = x.title;
+    if (x.description) specific.push(x.description);
+  });
+  let general = '';
+  refs.forEach(r => {
+    const d = resolve(r);
+    if (!d) return;
+    const sub = laInfo(d, core, local, depth + 1);
+    if (!out.title && sub.title) out.title = sub.title;
+    if (!general && sub.description) general = sub.description;
+  });
+  out.description = laClean((node.title && node.description) ? node.description : (general || node.description || specific.join(' ')));
+  return out;
+}
+
+function parseLa(core, schemas) {
+  const coreDefs = (core && (core.$defs || core.definitions)) || {};
+  const entries = [];
+  const props = {};
+  schemas.forEach(sc => {
+    if (!sc.schema) return;
+    const schema = sc.schema;
+    const local = schema.$defs || schema.definitions || {};
+    const typeName = schema.title || sc.file;
+    const rawDesc = schema.description || '';
+    const firstLine = rawDesc.split('\n')[0].replace(/\\_/g, '_').replace(/^_+|_+$/g, '');
+    const api = (rawDesc.match(/\[API\]\(([^)]+)\)/) || [])[1] || '';
+    const docUrl = LA_DOCS + sc.file + '/';
+    const addProps = (propObj, owner) => {
+      Object.keys(propObj || {}).forEach(name => {
+        if (LA_SKIP.indexOf(name) >= 0) return;
+        const info = laInfo(propObj[name], coreDefs, local, 0);
+        if (!props[name]) props[name] = { id: name, kind: 'property', label: name, crm: '', description: '', usedBy: [], props: [], link: docUrl };
+        const pr = props[name];
+        if (!pr.crm && /^crm:/.test(info.title)) pr.crm = info.title;
+        if (!pr.description && info.description) pr.description = info.description;
+        if (pr.usedBy.indexOf(owner) < 0) pr.usedBy.push(owner);
+      });
+    };
+    entries.push({
+      id: typeName, kind: 'class', label: typeName,
+      crm: /^crm:/.test(firstLine) ? firstLine : '',
+      description: laClean(rawDesc.split('\n').slice(1).join(' ')),
+      usedBy: [], props: Object.keys(schema.properties || {}).filter(n => LA_SKIP.indexOf(n) < 0),
+      link: api || docUrl,
+    });
+    addProps(schema.properties, typeName);
+    Object.keys(local).forEach(key => {
+      const d = local[key];
+      if (!d || !d.properties) return;
+      entries.push({
+        id: key, kind: 'class', label: key,
+        crm: /^crm:/.test(d.title || '') ? d.title : '',
+        description: laClean(d.description),
+        usedBy: [typeName], props: Object.keys(d.properties).filter(n => LA_SKIP.indexOf(n) < 0),
+        link: docUrl,
+      });
+      addProps(d.properties, key);
+    });
+  });
+  const seen = {};
+  const out = [];
+  entries.forEach(e => { if (!seen[e.id]) { seen[e.id] = true; out.push(e); } });
+  Object.keys(props).forEach(k => { if (!seen[k]) { seen[k] = true; props[k].usedBy.sort(); out.push(props[k]); } });
+  laByName = {};
+  out.forEach(e => laByName[e.id] = e);
+  return out;
+}
+
+async function loadLa() {
+  if (laIndex) return laIndex;
+  if (!laLoading) {
+    laLoading = (async () => {
+      const bases = [];
+      if (laSettings.url) bases.push(laSettings.url.replace(/\/?$/, '/'));
+      bases.push('https://linked.art/api/1.0/schema/');
+      bases.push(new URL('linked_art_schema/', location.href).href);
+      for (const base of bases) {
+        const names = ['core'].concat(LA_FILES);
+        const docs = await Promise.all(names.map(n =>
+          fetch(base + n + '.json').then(r => r.ok ? r.json() : null).catch(() => null)));
+        const schemas = LA_FILES.map((f, i) => ({ file: f, schema: docs[i + 1] })).filter(x => x.schema);
+        if (!schemas.length) continue;
+        const idx = parseLa(docs[0], schemas);
+        if (idx.length) { laIndex = idx; return idx; }
+      }
+      throw new Error('Linked Art schemas not found. Allow access to linked.art/api/1.0/schema/, or save the schema files (core.json, person.json, ...) in a linked_art_schema folder next to this widget, or set the folder URL in Settings.');
+    })().finally(() => { laLoading = null; });
+  }
+  return laLoading;
+}
+
+function laText(e) {
+  const lines = [e.label + '  (' + (e.kind === 'class' ? 'type / class' : 'property') + ')'];
+  if (e.crm) lines.push(e.crm);
+  if (e.description) lines.push('', e.description);
+  if (e.kind === 'property' && e.usedBy.length) lines.push('', 'Used by: ' + e.usedBy.join(', '));
+  if (e.kind === 'class' && e.props.length) lines.push('', 'Properties: ' + e.props.join(', '));
+  if (e.kind === 'class' && e.usedBy.length) lines.push('', 'Part of: ' + e.usedBy.join(', '));
+  return lines.join('\n');
+}
+
+function laDesc(e) {
+  const kind = e.kind === 'class' ? 'Type' : 'Property';
+  const note = e.description ? ' \u2022 ' + e.description.slice(0, 90) + (e.description.length > 90 ? '\u2026' : '') : '';
+  return kind + (e.crm ? ' \u2022 ' + e.crm : '') + note;
+}
+
+async function searchLa(q) {
+  const idx = await loadLa();
+  const kind = document.getElementById('crmKind').value;
+  const t = q.trim().toLowerCase().replace(/[_-]+/g, ' ');
+  if (!t) return [];
+  const tokens = t.split(/\s+/);
+  const scored = [];
+  for (const e of idx) {
+    if (kind !== 'all' && e.kind !== kind) continue;
+    const name = e.id.toLowerCase().replace(/_/g, ' ');
+    const crm = e.crm.toLowerCase().replace(/[_]+/g, ' ');
+    const full = name + ' ' + crm + ' ' + e.description.toLowerCase();
+    let sc = null;
+    if (name === t) sc = 0;
+    else if (name.startsWith(t)) sc = 1;
+    else if (tokens.every(k => name.includes(k))) sc = 2;
+    else if (tokens.every(k => (name + ' ' + crm).includes(k))) sc = 3;
+    else if (tokens.every(k => full.includes(k))) sc = 4;
+    if (sc !== null) scored.push({ sc, e });
+  }
+  scored.sort((a, b) => a.sc - b.sc || (a.e.kind === b.e.kind ? 0 : a.e.kind === 'class' ? -1 : 1) || a.e.id.localeCompare(b.e.id));
+  return scored.slice(0, LA_LIMIT).map(({ e }) => ({ id: e.id, label: e.label, desc: laDesc(e), text: laText(e) }));
+}
+
 const SOURCES = [
   { key: 'wikidata', prefix: 'wikidata', label: 'Wikidata', search: searchWikidata,
     url: id => 'https://www.wikidata.org/wiki/' + id },
@@ -361,6 +532,8 @@ const SOURCES = [
     url: id => 'https://vocab.getty.edu/page/tgn/' + id, preview: id => gettyPreview('tgn', id) },
   { key: 'crm', prefix: 'CRM', label: 'CIDOC-CRM', search: searchCrm,
     url: id => crmByCode[id] ? crmByCode[id].uri : 'https://cidoc-crm.org/' },
+  { key: 'la', prefix: 'LA', label: 'Linked Art model', search: searchLa,
+    url: id => laByName[id] ? laByName[id].link : LA_DOCS },
 ];
 const byKey = {};
 SOURCES.forEach(s => byKey[s.key] = s);
@@ -381,6 +554,8 @@ function validKeys(list) {
 const urlParam = new URLSearchParams(location.search).get('sources');
 const urlCrm = new URLSearchParams(location.search).get('crm_url') || '';
 crmSettings.url = urlCrm;
+const urlLa = new URLSearchParams(location.search).get('la_url') || '';
+laSettings.url = urlLa;
 const urlKeys = validKeys(urlParam ? urlParam.split(',') : []);
 const allKeys = SOURCES.map(s => s.key);
 let enabledKeys = urlKeys.length ? urlKeys : allKeys;
@@ -534,7 +709,7 @@ document.getElementById('pvClose').onclick = hidePreview;
 
 // ---- rendering ----
 function renderTabs() {
-  document.getElementById('crmOpts').style.display = activeKey === 'crm' ? '' : 'none';
+  document.getElementById('crmOpts').style.display = (activeKey === 'crm' || activeKey === 'la') ? '' : 'none';
   const el = document.getElementById('tabs');
   el.textContent = '';
   SOURCES.filter(s => enabledKeys.includes(s.key)).forEach(s => {
@@ -562,7 +737,9 @@ function renderChips() {
     a.rel = 'noopener';
     a.textContent = s.prefix + ':' + selected[s.key];
     const sid = selected[s.key];
-    attachPreview(a, s.prefix + ':' + sid, s.key === 'crm' ? (() => crmByCode[selected.crm] ? crmText(crmByCode[selected.crm]) : null) : null, s.preview ? (() => s.preview(sid)) : null);
+    const chipText = s.key === 'crm' ? (() => crmByCode[sid] ? crmText(crmByCode[sid]) : null)
+      : s.key === 'la' ? (() => laByName[sid] ? laText(laByName[sid]) : null) : null;
+    attachPreview(a, s.prefix + ':' + sid, chipText, s.preview ? (() => s.preview(sid)) : null);
     const x = document.createElement('button');
     x.title = 'Remove';
     x.textContent = '×';
@@ -653,6 +830,7 @@ grist.onRecord((rec, m) => {
   currentId = rec.id;
   if (pending === 0) parseValue(val(rec, m, 'ExternalId'));
   if (selected.crm && !crmIndex) loadCrm().then(renderChips).catch(() => {});
+  if (selected.la && !laIndex) loadLa().then(renderChips).catch(() => {});
   renderTabs();
   renderChips();
   const name = nameText(val(rec, m, 'Name'));
@@ -672,6 +850,7 @@ grist.onOptions(opts => {
   const saved = validKeys(opts && Array.isArray(opts.sources) ? opts.sources : []);
   enabledKeys = saved.length ? saved : (urlKeys.length ? urlKeys : allKeys);
   crmSettings.url = (opts && typeof opts.crmUrl === 'string' && opts.crmUrl) ? opts.crmUrl : urlCrm;
+  laSettings.url = (opts && typeof opts.laUrl === 'string' && opts.laUrl) ? opts.laUrl : urlLa;
   if (!enabledKeys.includes(activeKey)) activeKey = enabledKeys[0];
   renderTabs();
   search();
@@ -696,6 +875,7 @@ function showConfig(on) {
     list.appendChild(label);
   });
   document.getElementById('cfgCrm').value = crmSettings.url || '';
+  document.getElementById('cfgLa').value = laSettings.url || '';
   document.getElementById('cfgMsg').textContent = '';
 }
 
@@ -710,6 +890,10 @@ document.getElementById('cfgSave').onclick = async () => {
     await grist.setOption('crmUrl', crmUrl);
     crmSettings.url = crmUrl;
     crmIndex = null;
+    const laUrl = document.getElementById('cfgLa').value.trim();
+    await grist.setOption('laUrl', laUrl);
+    laSettings.url = laUrl;
+    laIndex = null;
     enabledKeys = keys;
     if (!enabledKeys.includes(activeKey)) activeKey = enabledKeys[0];
     renderTabs();
