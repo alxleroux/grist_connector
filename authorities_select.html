@@ -35,7 +35,7 @@
 </head>
 <body>
 <div id="main">
-  <div style="text-align:right;font-size:12px;margin-bottom:4px"><small style="color:#999">v9</small> <a id="gear" href="#" style="color:#555;text-decoration:none">⚙ Sources</a></div>
+  <div style="text-align:right;font-size:12px;margin-bottom:4px"><small style="color:#999">v10</small> <a id="gear" href="#" style="color:#555;text-decoration:none">⚙ Sources</a></div>
   <div id="tabs"></div>
   <div id="crmOpts" style="display:none;margin-bottom:6px;font-size:12px">Show: <select id="crmKind"><option value="all">types/classes and properties</option><option value="class">types/classes only</option><option value="property">properties only</option></select></div>
   <input id="q" placeholder="Search...">
@@ -111,7 +111,9 @@ const NS_RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
 const NS_RDFS = 'http://www.w3.org/2000/01/rdf-schema#';
 const NS_XML = 'http://www.w3.org/XML/1998/namespace';
 let crmIndex = null;
-let crmByCode = {};
+let crmByCode = {};      // full name -> entry, e.g. E13_Attribute_Assignment
+let crmByShort = {};     // short code -> entry, e.g. E13 (older stored values)
+const crmGet = id => crmByCode[id] || crmByShort[id] || null;
 let crmLoading = null;
 const crmSettings = { url: '' };
 
@@ -140,7 +142,8 @@ function parseCrm(xmlText) {
       return n ? lastSegment(n.getAttributeNS(NS_RDF, 'resource') || n.getAttribute('rdf:resource') || '') : '';
     };
     out.push({
-      id: name.split('_')[0],
+      id: name,
+      code: name.split('_')[0],
       kind,
       uri: about.indexOf('http') === 0 ? about : 'http://www.cidoc-crm.org/cidoc-crm/' + name,
       label: labelEl ? labelEl.textContent.trim() : name.replace(/_/g, ' '),
@@ -151,11 +154,13 @@ function parseCrm(xmlText) {
   };
   Array.from(doc.getElementsByTagNameNS(NS_RDFS, 'Class')).forEach(e => add(e, 'class'));
   Array.from(doc.getElementsByTagNameNS(NS_RDF, 'Property')).forEach(e => add(e, 'property'));
-  const byCode = {};
-  out.forEach(e => byCode[e.id] = e);
-  const nice = n => { const t = n && byCode[n.split('_')[0]]; return t ? t.label : (n || '').replace(/_/g, ' '); };
+  const byName = {};
+  const byShort = {};
+  out.forEach(e => { byName[e.id] = e; byShort[e.code] = e; });
+  const nice = n => { const t = n && byName[n]; return t ? t.label : (n || '').replace(/_/g, ' '); };
   out.forEach(e => { e.domainLabel = nice(e.domain); e.rangeLabel = nice(e.range); });
-  crmByCode = byCode;
+  crmByCode = byName;
+  crmByShort = byShort;
   return out;
 }
 
@@ -203,7 +208,7 @@ async function searchCrm(q) {
   const scored = [];
   for (const e of idx) {
     if (kind !== 'all' && e.kind !== kind) continue;
-    const code = e.id.toLowerCase();
+    const code = e.code.toLowerCase();
     const name = e.label.toLowerCase().replace(/^[ep]\d+i?\s+/, '');
     const full = name + ' ' + e.comment.toLowerCase();
     let sc = null;
@@ -215,7 +220,7 @@ async function searchCrm(q) {
     else if (tokens.every(k => full.includes(k))) sc = 5;
     if (sc !== null) scored.push({ sc, e });
   }
-  const num = e => parseInt(e.id.replace(/^\D+/, ''), 10) || 0;
+  const num = e => parseInt(e.code.replace(/^\D+/, ''), 10) || 0;
   scored.sort((a, b) => a.sc - b.sc || (a.e.kind === b.e.kind ? 0 : a.e.kind === 'class' ? -1 : 1) || num(a.e) - num(b.e) || a.e.id.localeCompare(b.e.id));
   return scored.slice(0, CRM_LIMIT).map(({ e }) => ({ id: e.id, label: e.label, desc: crmDesc(e), text: crmText(e) }));
 }
@@ -531,7 +536,7 @@ const SOURCES = [
   { key: 'tgn', prefix: 'TGN', label: 'Getty TGN (places)', search: searchGetty('tgn'),
     url: id => 'https://vocab.getty.edu/page/tgn/' + id, preview: id => gettyPreview('tgn', id) },
   { key: 'crm', prefix: 'CRM', label: 'CIDOC-CRM', search: searchCrm,
-    url: id => crmByCode[id] ? crmByCode[id].uri : 'https://cidoc-crm.org/' },
+    url: id => crmGet(id) ? crmGet(id).uri : 'https://cidoc-crm.org/' },
   { key: 'la', prefix: 'LA', label: 'Linked Art model', search: searchLa,
     url: id => laByName[id] ? laByName[id].link : LA_DOCS },
 ];
@@ -737,7 +742,7 @@ function renderChips() {
     a.rel = 'noopener';
     a.textContent = s.prefix + ':' + selected[s.key];
     const sid = selected[s.key];
-    const chipText = s.key === 'crm' ? (() => crmByCode[sid] ? crmText(crmByCode[sid]) : null)
+    const chipText = s.key === 'crm' ? (() => crmGet(sid) ? crmText(crmGet(sid)) : null)
       : s.key === 'la' ? (() => laByName[sid] ? laText(laByName[sid]) : null) : null;
     attachPreview(a, s.prefix + ':' + sid, chipText, s.preview ? (() => s.preview(sid)) : null);
     const x = document.createElement('button');
