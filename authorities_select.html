@@ -35,7 +35,7 @@
 </head>
 <body>
 <div id="main">
-  <div style="text-align:right;font-size:12px;margin-bottom:4px"><small style="color:#999">v7</small> <a id="gear" href="#" style="color:#555;text-decoration:none">⚙ Sources</a></div>
+  <div style="text-align:right;font-size:12px;margin-bottom:4px"><small style="color:#999">v8</small> <a id="gear" href="#" style="color:#555;text-decoration:none">⚙ Sources</a></div>
   <div id="tabs"></div>
   <div id="crmOpts" style="display:none;margin-bottom:6px;font-size:12px">Show: <select id="crmKind"><option value="all">classes and properties</option><option value="class">classes only</option><option value="property">properties only</option></select></div>
   <input id="q" placeholder="Search...">
@@ -216,17 +216,149 @@ async function searchCrm(q) {
   return scored.slice(0, CRM_LIMIT).map(({ e }) => ({ id: e.id, label: e.label, desc: crmDesc(e), text: crmText(e) }));
 }
 
+// ---- Getty JSON-LD preview (Linked Art model from data.getty.edu) ----
+const gettyCache = {};
+
+async function fetchGetty(type, id) {
+  const key = type + '/' + id;
+  if (gettyCache[key]) return gettyCache[key];
+  let res;
+  try { res = await fetch('https://data.getty.edu/vocab/' + type + '/' + id, { headers: { Accept: 'application/ld+json, application/json' } }); }
+  catch (e) { throw new Error('request blocked or unreachable (CORS or network)'); }
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  let data = await res.json();
+  if (Array.isArray(data)) data = data[0];
+  if (data && Array.isArray(data['@graph'])) {
+    data = data['@graph'].find(x => x && x.id && String(x.id).endsWith('/' + id)) || data['@graph'][0];
+  }
+  gettyCache[key] = data;
+  return data;
+}
+
+const asArr = v => v === null || v === undefined ? [] : (Array.isArray(v) ? v : [v]);
+const labelOf = o => o ? (o._label || o.label || (typeof o.content === 'string' ? o.content : '')) : '';
+const uniq = list => list.filter((x, i) => x && list.indexOf(x) === i);
+const stripHtml = t => String(t).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+const yearOf = d => { const m = String(d || '').match(/^(-?\d{1,4})/); return m ? m[1] : ''; };
+
+function lifeEvent(ev) {
+  if (!ev) return '';
+  const ts = ev.timespan;
+  let when = '';
+  if (ts) {
+    const disp = asArr(ts.identified_by).map(x => x && x.content).find(Boolean);
+    when = disp || uniq([yearOf(ts.begin_of_the_begin), yearOf(ts.end_of_the_end)]).join('\u2013');
+  }
+  const where = asArr(ev.took_place_at).map(labelOf).filter(Boolean).join(', ');
+  return [when, where].filter(Boolean).join(' \u2022 ');
+}
+
+function renderGetty(data, type, id) {
+  const root = document.createElement('div');
+  root.style.whiteSpace = 'normal';
+  const row = (label, value) => {
+    if (!value || (Array.isArray(value) && !value.length)) return;
+    const d = document.createElement('div');
+    d.style.margin = '3px 0';
+    const b = document.createElement('b');
+    b.textContent = label + ': ';
+    d.appendChild(b);
+    d.appendChild(document.createTextNode(Array.isArray(value) ? value.join('; ') : value));
+    root.appendChild(d);
+  };
+
+  const names = asArr(data.identified_by).filter(n => n && n.type === 'Name' && n.content);
+  const isPref = n => asArr(n.classified_as).some(c => /300404670|preferred/i.test((c.id || '') + ' ' + labelOf(c)));
+  const pref = names.find(isPref) || names[0];
+  const title = (pref && pref.content) || data._label || id;
+
+  const h = document.createElement('div');
+  h.style.cssText = 'font-size:15px;font-weight:bold';
+  h.textContent = title;
+  root.appendChild(h);
+  const sub = document.createElement('div');
+  sub.style.cssText = 'color:#666;margin-bottom:4px';
+  sub.textContent = [data.type, type.toUpperCase() + ' ' + id].filter(Boolean).join(' \u2022 ');
+  root.appendChild(sub);
+
+  row('Classified as', uniq(asArr(data.classified_as).map(labelOf)).slice(0, 12));
+  row('Born', lifeEvent(data.born));
+  row('Died', lifeEvent(data.died));
+  row('Formed', lifeEvent(data.formed_by));
+  row('Dissolved', lifeEvent(data.dissolved_by));
+  row('Part of / broader', uniq(asArr(data.broader).concat(asArr(data.part_of), asArr(data.member_of)).map(labelOf)).slice(0, 8));
+  if (typeof data.defined_by === 'string') {
+    const m = data.defined_by.match(/POINT\s*\(\s*(-?[\d.]+)\s+(-?[\d.]+)\s*\)/i);
+    if (m) row('Coordinates', parseFloat(m[2]) + ', ' + parseFloat(m[1]));
+  }
+  row('Other names', uniq(names.filter(n => n !== pref).map(n => n.content)).slice(0, 10));
+
+  asArr(data.referred_to_by).map(n => stripHtml((n && n.content) || '')).filter(Boolean).slice(0, 2).forEach(t => {
+    const d = document.createElement('div');
+    d.style.cssText = 'margin:6px 0;color:#333';
+    d.textContent = t.length > 450 ? t.slice(0, 450) + '\u2026' : t;
+    root.appendChild(d);
+  });
+
+  const eq = uniq(asArr(data.equivalent).map(e => e && e.id));
+  if (eq.length) {
+    const d = document.createElement('div');
+    d.style.margin = '6px 0';
+    const b = document.createElement('b');
+    b.textContent = 'Same as: ';
+    d.appendChild(b);
+    eq.slice(0, 8).forEach(u => {
+      const a = document.createElement('a');
+      a.href = u;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      let host = u;
+      try { host = new URL(u).hostname.replace(/^www\./, ''); } catch (e) {}
+      a.textContent = host + ' ';
+      a.title = u;
+      a.style.marginRight = '6px';
+      d.appendChild(a);
+    });
+    root.appendChild(d);
+  }
+
+  const det = document.createElement('details');
+  det.style.marginTop = '8px';
+  const sum = document.createElement('summary');
+  sum.textContent = 'Raw JSON-LD';
+  sum.style.cursor = 'pointer';
+  det.appendChild(sum);
+  const src = document.createElement('a');
+  src.href = 'https://data.getty.edu/vocab/' + type + '/' + id;
+  src.target = '_blank';
+  src.rel = 'noopener';
+  src.textContent = 'open source file \u2197';
+  src.style.cssText = 'display:block;margin:4px 0';
+  det.appendChild(src);
+  const pre = document.createElement('pre');
+  pre.style.cssText = 'font-size:11px;white-space:pre-wrap;word-break:break-all;margin:0';
+  const json = JSON.stringify(data, null, 1);
+  pre.textContent = json.length > 6000 ? json.slice(0, 6000) + '\n\u2026' : json;
+  det.appendChild(pre);
+  root.appendChild(det);
+  return root;
+}
+
+async function gettyPreview(type, id) {
+  return renderGetty(await fetchGetty(type, id), type, id);
+}
+
 const SOURCES = [
   { key: 'wikidata', prefix: 'wikidata', label: 'Wikidata', search: searchWikidata,
     url: id => 'https://www.wikidata.org/wiki/' + id },
   { key: 'gnd', prefix: 'GND', label: 'GND', search: searchGnd,
     url: id => 'https://d-nb.info/gnd/' + id },
   { key: 'ulan', prefix: 'ULAN', label: 'Getty ULAN (artists)', search: searchGetty('ulan'),
-    url: id => 'https://vocab.getty.edu/page/ulan/' + id },
+    url: id => 'https://vocab.getty.edu/page/ulan/' + id, preview: id => gettyPreview('ulan', id) },
   { key: 'aat', prefix: 'AAT', label: 'Getty AAT (concepts)', search: searchGetty('aat'),
-    url: id => 'https://vocab.getty.edu/page/aat/' + id },
+    url: id => 'https://vocab.getty.edu/page/aat/' + id, preview: id => gettyPreview('aat', id) },
   { key: 'tgn', prefix: 'TGN', label: 'Getty TGN (places)', search: searchGetty('tgn'),
-    url: id => 'https://vocab.getty.edu/page/tgn/' + id },
+    url: id => 'https://vocab.getty.edu/page/tgn/' + id, preview: id => gettyPreview('tgn', id) },
   { key: 'crm', prefix: 'CRM', label: 'CIDOC-CRM', search: searchCrm,
     url: id => crmByCode[id] ? crmByCode[id].uri : 'https://cidoc-crm.org/' },
 ];
@@ -339,26 +471,38 @@ const pv = document.getElementById('preview');
 const pvFrame = document.getElementById('pvFrame');
 let showTimer = null, hideTimer = null;
 
-function showPreview(a, title, text) {
+let pvToken = 0;
+function showPreview(a, title, text, loader) {
   const r = a.getBoundingClientRect();
   const vh = window.innerHeight;
   const below = vh - r.bottom - 8;
   const above = r.top - 8;
   let top, height;
-  if (below >= 180 || below >= above) { height = Math.max(120, Math.min(320, below)); top = r.bottom + 4; }
-  else { height = Math.max(120, Math.min(320, above)); top = Math.max(4, r.top - 4 - height); }
+  if (below >= 180 || below >= above) { height = Math.max(120, Math.min(340, below)); top = r.bottom + 4; }
+  else { height = Math.max(120, Math.min(340, above)); top = Math.max(4, r.top - 4 - height); }
   pv.style.top = top + 'px';
   pv.style.height = height + 'px';
   pv.style.display = 'flex';
   document.getElementById('pvTitle').textContent = title;
   document.getElementById('pvOpen').href = a.href;
   const box = document.getElementById('pvText');
-  if (text) {
-    box.textContent = text;
+  const token = ++pvToken;
+  if (loader || text) {
+    box.textContent = loader ? 'Loading JSON-LD...' : text;
     box.style.display = 'block';
     pvFrame.style.display = 'none';
     pvFrame.removeAttribute('src');
     document.getElementById('pvNote').style.display = 'none';
+    if (loader) {
+      loader().then(node => {
+        if (token !== pvToken) return;
+        box.textContent = '';
+        if (typeof node === 'string') box.textContent = node; else box.appendChild(node);
+      }).catch(e => {
+        if (token !== pvToken) return;
+        box.textContent = 'Could not load the JSON-LD: ' + e.message + '\nUse Open to see the page instead.';
+      });
+    }
   } else {
     box.style.display = 'none';
     pvFrame.style.display = '';
@@ -368,14 +512,15 @@ function showPreview(a, title, text) {
 }
 
 function hidePreview() {
+  pvToken++;
   pv.style.display = 'none';
   pvFrame.removeAttribute('src');
 }
 
-function attachPreview(link, title, textFn) {
+function attachPreview(link, title, textFn, loader) {
   link.addEventListener('mouseenter', () => {
     clearTimeout(hideTimer); clearTimeout(showTimer);
-    showTimer = setTimeout(() => showPreview(link, title, textFn ? textFn() : null), 350);
+    showTimer = setTimeout(() => showPreview(link, title, textFn ? textFn() : null, loader), 350);
   });
   link.addEventListener('mouseleave', () => {
     clearTimeout(showTimer);
@@ -416,7 +561,8 @@ function renderChips() {
     a.target = '_blank';
     a.rel = 'noopener';
     a.textContent = s.prefix + ':' + selected[s.key];
-    attachPreview(a, s.prefix + ':' + selected[s.key], s.key === 'crm' ? (() => crmByCode[selected.crm] ? crmText(crmByCode[selected.crm]) : null) : null);
+    const sid = selected[s.key];
+    attachPreview(a, s.prefix + ':' + sid, s.key === 'crm' ? (() => crmByCode[selected.crm] ? crmText(crmByCode[selected.crm]) : null) : null, s.preview ? (() => s.preview(sid)) : null);
     const x = document.createElement('button');
     x.title = 'Remove';
     x.textContent = '×';
@@ -429,6 +575,7 @@ function renderChips() {
 
 function renderResults() {
   resultsEl.textContent = '';
+  const src = byKey[activeKey];
   lastItems.forEach(item => {
     const li = document.createElement('li');
     if (selected[activeKey] === item.id) li.className = 'sel';
@@ -437,14 +584,14 @@ function renderResults() {
     li.appendChild(b);
     li.appendChild(document.createTextNode(' (' + item.id + ')'));
     const link = document.createElement('a');
-    link.href = byKey[activeKey].url(item.id);
+    link.href = src.url(item.id);
     link.target = '_blank';
     link.rel = 'noopener';
-    link.title = 'Open in ' + byKey[activeKey].label;
+    link.title = 'Open in ' + src.label + (src.preview ? ' (hover: JSON-LD preview)' : '');
     link.textContent = ' ↗';
     link.style.cssText = 'text-decoration:none;font-weight:bold;color:#1a73e8;padding:0 4px';
     link.onclick = e => e.stopPropagation();
-    attachPreview(link, item.label, item.text ? (() => item.text) : null);
+    attachPreview(link, item.label, item.text ? (() => item.text) : null, src.preview ? (() => src.preview(item.id)) : null);
     li.appendChild(link);
     if (item.desc) {
       li.appendChild(document.createElement('br'));
